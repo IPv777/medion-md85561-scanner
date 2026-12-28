@@ -1,0 +1,1698 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Media;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace MedionScannerNative
+{
+    static class WinUsbNative
+    {
+        public const uint DIGCF_PRESENT = 0x02;
+        public const uint DIGCF_DEVICEINTERFACE = 0x10;
+        public const uint GENERIC_READ = 0x80000000;
+        public const uint GENERIC_WRITE = 0x40000000;
+        public const uint FILE_SHARE_READ = 1;
+        public const uint FILE_SHARE_WRITE = 2;
+        public const uint OPEN_EXISTING = 3;
+        public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+        public const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+        public const int ERROR_IO_PENDING = 997;
+        public const int PIPE_TYPE_ISOCHRONOUS = 1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVICE_INTERFACE_DATA
+        {
+            public uint cbSize;
+            public Guid InterfaceClassGuid;
+            public uint Flags;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct WINUSB_SETUP_PACKET
+        {
+            public byte RequestType;
+            public byte Request;
+            public ushort Value;
+            public ushort Index;
+            public ushort Length;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WINUSB_PIPE_INFORMATION_EX
+        {
+            public int PipeType;
+            public byte PipeId;
+            public ushort MaximumPacketSize;
+            public byte Interval;
+            public uint MaximumBytesPerInterval;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct USB_INTERFACE_DESCRIPTOR
+        {
+            public byte bLength;
+            public byte bDescriptorType;
+            public byte bInterfaceNumber;
+            public byte bAlternateSetting;
+            public byte bNumEndpoints;
+            public byte bInterfaceClass;
+            public byte bInterfaceSubClass;
+            public byte bInterfaceProtocol;
+            public byte iInterface;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct USBD_ISO_PACKET_DESCRIPTOR
+        {
+            public uint Offset;
+            public uint Length;
+            public int Status;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct OVERLAPPED
+        {
+            public IntPtr Internal;
+            public IntPtr InternalHigh;
+            public uint Offset;
+            public uint OffsetHigh;
+            public IntPtr hEvent;
+        }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, string enumerator, IntPtr hwndParent, uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInterfaces(IntPtr devInfoSet, IntPtr devInfoData, ref Guid interfaceClassGuid, uint memberIndex, ref SP_DEVICE_INTERFACE_DATA devInterfaceData);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr devInfoSet, ref SP_DEVICE_INTERFACE_DATA devInterfaceData, IntPtr detailData, uint detailDataSize, out uint requiredSize, IntPtr devInfoData);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr devInfoSet);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern IntPtr CreateFile(string fileName, uint access, uint shareMode, IntPtr secAttr, uint creation, uint flagsAndAttr, IntPtr templateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr h);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr CreateEvent(IntPtr secAttr, bool manualReset, bool initialState, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ResetEvent(IntPtr hEvent);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool waitAll, uint timeoutMs);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_Initialize(IntPtr deviceHandle, out IntPtr interfaceHandle);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_Free(IntPtr interfaceHandle);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_QueryInterfaceSettings(IntPtr interfaceHandle, byte altSettingNumber, out USB_INTERFACE_DESCRIPTOR desc);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_SetCurrentAlternateSetting(IntPtr interfaceHandle, byte altSettingNumber);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_QueryPipeEx(IntPtr interfaceHandle, byte altSettingNumber, byte pipeIndex, out WINUSB_PIPE_INFORMATION_EX pipeInfo);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_ControlTransfer(IntPtr interfaceHandle, WINUSB_SETUP_PACKET setupPacket, byte[] buffer, uint bufferLength, out uint lengthTransferred, IntPtr overlapped);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_RegisterIsochBuffer(IntPtr interfaceHandle, byte pipeId, IntPtr buffer, uint bufferLength, out IntPtr isochBufferHandle);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_UnregisterIsochBuffer(IntPtr isochBufferHandle);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_ReadIsochPipeAsap(IntPtr isochBufferHandle, uint offset, uint length, bool continueStream, uint numberOfPackets, IntPtr isoPacketDescriptors, IntPtr overlapped);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_GetOverlappedResult(IntPtr interfaceHandle, IntPtr overlapped, out uint bytesTransferred, bool wait);
+
+        [DllImport("winusb.dll", SetLastError = true)]
+        public static extern bool WinUsb_AbortPipe(IntPtr interfaceHandle, byte pipeId);
+    }
+
+    sealed class Ov5611Scanner : IDisposable
+    {
+        public const int FullW = 2592, FullH = 1944, FullSize = FullW * FullH; // 5,038,848 bytes
+        public const int PrevW = 640,  PrevH = 480,  PrevSize = PrevW * PrevH; // 307,200 bytes (~33 fps!)
+
+        const ushort OV534_REG_ADDRESS = 0xf1;
+        const ushort OV534_REG_SUBADDR = 0xf2;
+        const ushort OV534_REG_WRITE = 0xf3;
+        const ushort OV534_REG_READ = 0xf4;
+        const ushort OV534_REG_OPERATION = 0xf5;
+        const ushort OV534_REG_STATUS = 0xf6;
+        const byte OV534_OP_WRITE_3 = 0x37;
+        const byte OV534_OP_WRITE_2 = 0x33;
+        const byte OV534_OP_READ_2 = 0xf9;
+
+        const byte UVC_STREAM_ERR = 0x40;
+        const byte UVC_STREAM_PTS = 0x04;
+        const byte UVC_STREAM_EOF = 0x02;
+        const byte UVC_STREAM_FID = 0x01;
+
+        // 2592x1944 RAW8 from MQT5610RAW.set (5610MQT_str53)
+        static readonly byte[,] FullBridgeInit = new byte[,] {
+            {0xf1, 0x60},
+            {0x88, 0x20}, {0x89, 0x0a}, {0x8a, 0x98}, {0x8b, 0x07},
+            {0x8c, 0x01}, {0x8d, 0x10},
+            {0x1c, 0x00}, {0x1d, 0x48}, {0x1d, 0x00}, {0x1d, 0xff},
+            {0x1c, 0x0a}, {0x1d, 0x2e}, {0x1d, 0x1e},
+        };
+        static readonly byte[,] FullSensorInit = new byte[,] {
+            {0x12, 0x80}, {0x13, 0xc0}, {0x00, 0x08}, {0x01, 0x80}, {0x02, 0x80},
+            {0x09, 0x00}, {0x0e, 0x00}, {0x0d, 0x31}, {0x0f, 0x42}, {0x14, 0xc2},
+            {0x15, 0x00}, {0x35, 0x48}, {0x36, 0x20}, {0x37, 0x04}, {0x38, 0xd3},
+            {0x39, 0x00}, {0x3b, 0x18}, {0x3c, 0x1f}, {0x44, 0x00}, {0x49, 0x19},
+            {0x4b, 0x08}, {0x4c, 0x30}, {0x4d, 0x00}, {0x4e, 0x0f}, {0x4f, 0x0a},
+            {0x50, 0x4f}, {0x11, 0x81}, {0x12, 0x00}, {0x10, 0xf9}, {0x17, 0x10},
+            {0x18, 0xb2}, {0x1b, 0x00}, {0x33, 0x69}, {0x34, 0x5f}, {0x48, 0x40},
+            {0x3b, 0x08}, {0x4e, 0x07}, {0x1b, 0x00},
+        };
+
+        // 640x480 RAW8 (~33 fps!) from MQT5610RAW.set (5610MQT_str61)
+        static readonly byte[,] PrevBridgeInit = new byte[,] {
+            {0xf1, 0x60},
+            {0x88, 0x80}, {0x89, 0x02}, {0x8a, 0xe0}, {0x8b, 0x01},
+            {0x8c, 0x01}, {0x8d, 0x10},
+            {0x1c, 0x00}, {0x1d, 0x48}, {0x1d, 0x00}, {0x1d, 0xff},
+            {0x1c, 0x0a}, {0x1d, 0x2e}, {0x1d, 0x1e},
+        };
+        static readonly byte[,] PrevSensorInit = new byte[,] {
+            {0x12, 0x80}, {0x13, 0xc0}, {0x00, 0x08}, {0x01, 0x80}, {0x02, 0x80},
+            {0x09, 0x00}, {0x0e, 0x00}, {0x0d, 0x31}, {0x0f, 0x42}, {0x14, 0xc2},
+            {0x15, 0x00}, {0x35, 0x48}, {0x36, 0x20}, {0x37, 0x04}, {0x38, 0xd3},
+            {0x39, 0x00}, {0x3b, 0x18}, {0x3c, 0x1f}, {0x44, 0x00}, {0x49, 0x19},
+            {0x4b, 0x08}, {0x4c, 0x30}, {0x4d, 0x00}, {0x4e, 0x0f}, {0x4f, 0x0a},
+            {0x50, 0x4f}, {0x11, 0x80}, {0x12, 0x20}, {0x10, 0x3d}, {0x17, 0x14},
+            {0x18, 0x64}, {0x1b, 0x01}, {0x03, 0x4a}, {0x32, 0xa4}, {0x33, 0x1b},
+            {0x34, 0x5a}, {0x48, 0x00}, {0x3b, 0x08}, {0x4e, 0x07}, {0x1b, 0x01},
+        };
+
+        IntPtr hDev = new IntPtr(-1);
+        IntPtr hUsb = IntPtr.Zero;
+        byte isochPipe = 0;
+        uint bytesPerInterval = 0;
+        public int SensorId { get; private set; }
+        public bool IsOpen { get { return hUsb != IntPtr.Zero; } }
+
+        static List<Guid> FindInterfaceGuids()
+        {
+            var list = new List<Guid>();
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB\VID_05A9&PID_1550"))
+                {
+                    if (key != null)
+                    {
+                        foreach (var inst in key.GetSubKeyNames())
+                        {
+                            using (var dp = key.OpenSubKey(inst + @"\Device Parameters"))
+                            {
+                                if (dp == null) continue;
+                                var multi = dp.GetValue("DeviceInterfaceGUIDs") as string[];
+                                if (multi != null)
+                                    foreach (var s in multi) { Guid g; if (Guid.TryParse(s, out g) && !list.Contains(g)) list.Add(g); }
+                                var single = dp.GetValue("DeviceInterfaceGUID") as string;
+                                if (single != null)
+                                { Guid g; if (Guid.TryParse(single, out g) && !list.Contains(g)) list.Add(g); }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            Guid std = new Guid("A5DCBF10-6530-11D2-901F-00C04FB951ED");
+            if (!list.Contains(std)) list.Add(std);
+            return list;
+        }
+
+        static string FindDevicePath(Guid ifaceGuid)
+        {
+            Guid g = ifaceGuid;
+            IntPtr set = WinUsbNative.SetupDiGetClassDevs(ref g, null, IntPtr.Zero, WinUsbNative.DIGCF_PRESENT | WinUsbNative.DIGCF_DEVICEINTERFACE);
+            if (set == new IntPtr(-1)) return null;
+            try
+            {
+                uint idx = 0;
+                while (true)
+                {
+                    var data = new WinUsbNative.SP_DEVICE_INTERFACE_DATA();
+                    data.cbSize = (uint)Marshal.SizeOf(data);
+                    if (!WinUsbNative.SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, idx++, ref data)) break;
+                    uint req = 0;
+                    WinUsbNative.SetupDiGetDeviceInterfaceDetail(set, ref data, IntPtr.Zero, 0, out req, IntPtr.Zero);
+                    if (req == 0) continue;
+                    IntPtr detail = Marshal.AllocHGlobal((int)req);
+                    try
+                    {
+                        Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);
+                        uint dummy;
+                        if (WinUsbNative.SetupDiGetDeviceInterfaceDetail(set, ref data, detail, req, out dummy, IntPtr.Zero))
+                        {
+                            string p = Marshal.PtrToStringAuto(IntPtr.Add(detail, 4));
+                            if (p != null &&
+                                p.IndexOf("vid_05a9", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                p.IndexOf("pid_1550", StringComparison.OrdinalIgnoreCase) >= 0)
+                                return p;
+                        }
+                    }
+                    finally { Marshal.FreeHGlobal(detail); }
+                }
+            }
+            finally { WinUsbNative.SetupDiDestroyDeviceInfoList(set); }
+            return null;
+        }
+
+        public bool Open()
+        {
+            Dispose();
+            string path = null;
+            foreach (var g in FindInterfaceGuids())
+            {
+                path = FindDevicePath(g);
+                if (path != null) break;
+            }
+            if (path == null) return false;
+
+            hDev = WinUsbNative.CreateFile(path,
+                WinUsbNative.GENERIC_READ | WinUsbNative.GENERIC_WRITE,
+                WinUsbNative.FILE_SHARE_READ | WinUsbNative.FILE_SHARE_WRITE,
+                IntPtr.Zero, WinUsbNative.OPEN_EXISTING,
+                WinUsbNative.FILE_ATTRIBUTE_NORMAL | WinUsbNative.FILE_FLAG_OVERLAPPED,
+                IntPtr.Zero);
+            if (hDev == new IntPtr(-1)) return false;
+
+            if (!WinUsbNative.WinUsb_Initialize(hDev, out hUsb)) { Dispose(); return false; }
+
+            if (!RegW(0xe7, 0x3a) || !RegW(0xe0, 0x08)) { Dispose(); return false; }
+            Thread.Sleep(60);
+            if (!RegW(OV534_REG_ADDRESS, 0x60)) { Dispose(); return false; }
+            SccbW(0x12, 0x80);
+            Thread.Sleep(10);
+            SccbR(0x0a);
+            int id = SccbR(0x0a) << 8;
+            SccbR(0x0b);
+            id |= SccbR(0x0b);
+            SensorId = id;
+
+            WinUsbNative.USB_INTERFACE_DESCRIPTOR idesc;
+            if (!WinUsbNative.WinUsb_QueryInterfaceSettings(hUsb, 1, out idesc)) { Dispose(); return false; }
+            isochPipe = 0; bytesPerInterval = 0;
+            for (byte pi = 0; pi < idesc.bNumEndpoints; pi++)
+            {
+                WinUsbNative.WINUSB_PIPE_INFORMATION_EX pinfo;
+                if (WinUsbNative.WinUsb_QueryPipeEx(hUsb, 1, pi, out pinfo))
+                {
+                    if (pinfo.PipeType == WinUsbNative.PIPE_TYPE_ISOCHRONOUS && (pinfo.PipeId & 0x80) != 0)
+                    {
+                        isochPipe = pinfo.PipeId;
+                        bytesPerInterval = pinfo.MaximumBytesPerInterval;
+                        if (bytesPerInterval == 0)
+                        {
+                            int pkt = pinfo.MaximumPacketSize & 0x7ff;
+                            int mult = ((pinfo.MaximumPacketSize >> 11) & 3) + 1;
+                            bytesPerInterval = (uint)(pkt * mult);
+                        }
+                    }
+                }
+            }
+            if (isochPipe == 0 || bytesPerInterval == 0) { Dispose(); return false; }
+            return true;
+        }
+
+        void ApplyMode(bool fullRes, byte initialExp)
+        {
+            var bi = fullRes ? FullBridgeInit : PrevBridgeInit;
+            var si = fullRes ? FullSensorInit : PrevSensorInit;
+            for (int i = 0; i < bi.GetLength(0); i++) RegW(bi[i, 0], bi[i, 1]);
+            for (int i = 0; i < si.GetLength(0); i++)
+            {
+                byte r = si[i, 0];
+                byte v = (fullRes && initialExp != 0 && r == 0x10) ? initialExp : si[i, 1];
+                SccbW(r, v);
+            }
+            RegW(0xe0, 0x00);
+        }
+
+        public bool RegW(ushort reg, byte val)
+        {
+            if (hUsb == IntPtr.Zero) return false;
+            var sp = new WinUsbNative.WINUSB_SETUP_PACKET { RequestType = 0x40, Request = 0x01, Value = 0, Index = reg, Length = 1 };
+            uint xfer;
+            return WinUsbNative.WinUsb_ControlTransfer(hUsb, sp, new byte[] { val }, 1, out xfer, IntPtr.Zero);
+        }
+
+        public int RegR(ushort reg)
+        {
+            if (hUsb == IntPtr.Zero) return -1;
+            var sp = new WinUsbNative.WINUSB_SETUP_PACKET { RequestType = 0xC0, Request = 0x01, Value = 0, Index = reg, Length = 1 };
+            byte[] buf = new byte[1];
+            uint xfer;
+            if (!WinUsbNative.WinUsb_ControlTransfer(hUsb, sp, buf, 1, out xfer, IntPtr.Zero)) return -1;
+            return buf[0];
+        }
+
+        void SccbCheckStatus()
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                int d = RegR(OV534_REG_STATUS);
+                if (d == 0x00 || d == 0x04 || d < 0) return;
+                Thread.Sleep(2);
+            }
+        }
+
+        void SccbW(byte reg, byte val)
+        {
+            RegW(OV534_REG_SUBADDR, reg);
+            RegW(OV534_REG_WRITE, val);
+            RegW(OV534_REG_OPERATION, OV534_OP_WRITE_3);
+            SccbCheckStatus();
+        }
+
+        int SccbR(byte reg)
+        {
+            RegW(OV534_REG_SUBADDR, reg);
+            RegW(OV534_REG_OPERATION, OV534_OP_WRITE_2);
+            SccbCheckStatus();
+            RegW(OV534_REG_OPERATION, OV534_OP_READ_2);
+            SccbCheckStatus();
+            return RegR(OV534_REG_READ);
+        }
+
+        void SetLed(bool on)
+        {
+            int d = RegR(0x21);
+            if (d >= 0) RegW(0x21, (byte)(d | 0x80));
+            d = RegR(0x23);
+            if (d >= 0) RegW(0x23, (byte)(on ? (d | 0x80) : (d & 0x7f)));
+            if (!on)
+            {
+                d = RegR(0x21);
+                if (d >= 0) RegW(0x21, (byte)(d & 0x7f));
+            }
+        }
+
+        // Fast 33 fps 640x480 preview loop. Returns true if interrupted to capture a 5 MP shot.
+        public bool RunPreviewStream(Func<bool> stopRequested, Func<bool> captureRequested, Action<byte[]> onPreviewFrame, Action<Ov5611Scanner> onPoll)
+        {
+            if (hUsb == IntPtr.Zero || isochPipe == 0) return false;
+            ApplyMode(false, 0);
+            if (!WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 1)) return false;
+
+            const int numTransfers = 4;
+            const uint pktsPerXfer = 32;
+            uint xferBytes = pktsPerXfer * bytesPerInterval;
+            uint totalBytes = xferBytes * numTransfers;
+
+            IntPtr bigBuf = Marshal.AllocHGlobal((int)totalBytes);
+            IntPtr isochHandle;
+            if (!WinUsbNative.WinUsb_RegisterIsochBuffer(hUsb, isochPipe, bigBuf, totalBytes, out isochHandle))
+            {
+                Marshal.FreeHGlobal(bigBuf);
+                WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 0);
+                return false;
+            }
+
+            int descSize = Marshal.SizeOf(typeof(WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR));
+            int ovSize = Marshal.SizeOf(typeof(WinUsbNative.OVERLAPPED));
+            IntPtr[] descPtrs = new IntPtr[numTransfers];
+            IntPtr[] ovPtrs = new IntPtr[numTransfers];
+            IntPtr[] events = new IntPtr[numTransfers];
+            for (int i = 0; i < numTransfers; i++)
+            {
+                descPtrs[i] = Marshal.AllocHGlobal((int)(pktsPerXfer * descSize));
+                ovPtrs[i] = Marshal.AllocHGlobal(ovSize);
+                events[i] = WinUsbNative.CreateEvent(IntPtr.Zero, true, false, null);
+            }
+
+            bool wantCapture = false;
+            try
+            {
+                RegW(0xe0, 0x00);
+                SetLed(true);
+                for (int i = 0; i < numTransfers; i++)
+                {
+                    WinUsbNative.ResetEvent(events[i]);
+                    Marshal.StructureToPtr(new WinUsbNative.OVERLAPPED { hEvent = events[i] }, ovPtrs[i], false);
+                    WinUsbNative.WinUsb_ReadIsochPipeAsap(isochHandle, (uint)(i * xferBytes), xferBytes, i > 0, pktsPerXfer, descPtrs[i], ovPtrs[i]);
+                }
+
+                byte[] frame = new byte[PrevSize];
+                byte[] pktCopy = new byte[bytesPerInterval];
+                int pos = 0;
+                bool inFrame = false;
+                uint lastPts = 0;
+                byte lastFid = 0;
+                int cur = 0;
+                var lastPoll = DateTime.UtcNow;
+                int timeouts = 0;
+
+                while (!stopRequested())
+                {
+                    if (captureRequested()) { wantCapture = true; break; }
+
+                    uint wr = WinUsbNative.WaitForMultipleObjects(1, new IntPtr[] { events[cur] }, false, 500);
+                    if (wr != 0)
+                    {
+                        timeouts++;
+                        if (timeouts >= 4) break;
+                        onPoll(this);
+                        continue;
+                    }
+                    timeouts = 0;
+
+                    uint xfered;
+                    if (!WinUsbNative.WinUsb_GetOverlappedResult(hUsb, ovPtrs[cur], out xfered, false))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == 1167 || err == 31 || err == 22) break;
+                    }
+
+                    uint baseOff = (uint)(cur * xferBytes);
+                    for (int p = 0; p < pktsPerXfer; p++)
+                    {
+                        var d = (WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR)Marshal.PtrToStructure(
+                            IntPtr.Add(descPtrs[cur], p * descSize), typeof(WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR));
+                        if (d.Status != 0 || d.Length == 0) continue;
+
+                        int copyLen = (int)Math.Min(d.Length, bytesPerInterval);
+                        Marshal.Copy(IntPtr.Add(bigBuf, (int)(baseOff + d.Offset)), pktCopy, 0, copyLen);
+
+                        int off = 0, rem = copyLen;
+                        while (rem > 0)
+                        {
+                            int len = Math.Min(rem, 2040);
+                            if (len < 12 || pktCopy[off] != 12) { inFrame = false; break; }
+                            byte flags = pktCopy[off + 1];
+                            if ((flags & UVC_STREAM_ERR) != 0 || (flags & UVC_STREAM_PTS) == 0)
+                            {
+                                inFrame = false;
+                            }
+                            else
+                            {
+                                uint pts = (uint)(pktCopy[off + 2] | (pktCopy[off + 3] << 8) | (pktCopy[off + 4] << 16) | (pktCopy[off + 5] << 24));
+                                byte fid = (byte)(flags & UVC_STREAM_FID);
+                                int payLen = len - 12;
+
+                                if (pts != lastPts || fid != lastFid)
+                                {
+                                    if (inFrame && pos == PrevSize) onPreviewFrame(frame);
+                                    lastPts = pts; lastFid = fid; pos = 0; inFrame = true;
+                                    if (payLen > 0 && payLen <= PrevSize)
+                                    {
+                                        Buffer.BlockCopy(pktCopy, off + 12, frame, 0, payLen);
+                                        pos = payLen;
+                                    }
+                                }
+                                else if (inFrame)
+                                {
+                                    if (payLen > 0 && pos + payLen <= PrevSize)
+                                    {
+                                        Buffer.BlockCopy(pktCopy, off + 12, frame, pos, payLen);
+                                        pos += payLen;
+                                    }
+                                    if ((flags & UVC_STREAM_EOF) != 0)
+                                    {
+                                        lastPts = 0;
+                                        if (pos == PrevSize) onPreviewFrame(frame);
+                                        inFrame = false;
+                                    }
+                                }
+                            }
+                            off += len; rem -= len;
+                        }
+                    }
+
+                    if ((DateTime.UtcNow - lastPoll).TotalMilliseconds >= 35)
+                    {
+                        lastPoll = DateTime.UtcNow;
+                        onPoll(this);
+                        if (!IsOpen) break;
+                        if (captureRequested()) { wantCapture = true; break; }
+                    }
+
+                    WinUsbNative.ResetEvent(events[cur]);
+                    Marshal.StructureToPtr(new WinUsbNative.OVERLAPPED { hEvent = events[cur] }, ovPtrs[cur], false);
+                    bool ok = WinUsbNative.WinUsb_ReadIsochPipeAsap(isochHandle, baseOff, xferBytes, true, pktsPerXfer, descPtrs[cur], ovPtrs[cur]);
+                    int e = ok ? 0 : Marshal.GetLastWin32Error();
+                    if (!ok && e != WinUsbNative.ERROR_IO_PENDING)
+                        WinUsbNative.WinUsb_ReadIsochPipeAsap(isochHandle, baseOff, xferBytes, false, pktsPerXfer, descPtrs[cur], ovPtrs[cur]);
+
+                    cur = (cur + 1) % numTransfers;
+                }
+            }
+            finally
+            {
+                if (hUsb != IntPtr.Zero)
+                {
+                    RegW(0xe0, 0x01);
+                    WinUsbNative.WinUsb_AbortPipe(hUsb, isochPipe);
+                    Thread.Sleep(25);
+                    WinUsbNative.WinUsb_UnregisterIsochBuffer(isochHandle);
+                    WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 0);
+                    if (!wantCapture) { SetLed(false); RegW(0xe0, 0x00); }
+                }
+                for (int i = 0; i < numTransfers; i++)
+                {
+                    WinUsbNative.CloseHandle(events[i]);
+                    Marshal.FreeHGlobal(ovPtrs[i]);
+                    Marshal.FreeHGlobal(descPtrs[i]);
+                }
+                Marshal.FreeHGlobal(bigBuf);
+            }
+            return wantCapture;
+        }
+
+        // Single continuous 5 MP stream using OV5611 pipelined exposure switching (zero pipe abort/reset!):
+        // F#1 (startup transient) discarded -> write E1; F#2 = E0; F#3 = E1 -> write E2; F#4 = old E1 discarded; F#5 = E2.
+        // Verified ~3.55 s total for 3 exposures (0x18, 0x48, 0xf9) vs ~4.86 s previously.
+        public byte[][] CaptureHdrBracket(byte[] exposures, Action<int, int> onProgress)
+        {
+            if (hUsb == IntPtr.Zero || isochPipe == 0 || exposures == null || exposures.Length != 3) return null;
+            ApplyMode(true, exposures[0]);
+            if (!WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 1)) return null;
+
+            const int numTransfers = 4;
+            const uint pktsPerXfer = 32;
+            uint xferBytes = pktsPerXfer * bytesPerInterval;
+            uint totalBytes = xferBytes * numTransfers;
+
+            IntPtr bigBuf = Marshal.AllocHGlobal((int)totalBytes);
+            IntPtr isochHandle;
+            if (!WinUsbNative.WinUsb_RegisterIsochBuffer(hUsb, isochPipe, bigBuf, totalBytes, out isochHandle))
+            {
+                Marshal.FreeHGlobal(bigBuf);
+                WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 0);
+                return null;
+            }
+
+            int descSize = Marshal.SizeOf(typeof(WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR));
+            int ovSize = Marshal.SizeOf(typeof(WinUsbNative.OVERLAPPED));
+            IntPtr[] descPtrs = new IntPtr[numTransfers];
+            IntPtr[] ovPtrs = new IntPtr[numTransfers];
+            IntPtr[] events = new IntPtr[numTransfers];
+            for (int i = 0; i < numTransfers; i++)
+            {
+                descPtrs[i] = Marshal.AllocHGlobal((int)(pktsPerXfer * descSize));
+                ovPtrs[i] = Marshal.AllocHGlobal(ovSize);
+                events[i] = WinUsbNative.CreateEvent(IntPtr.Zero, true, false, null);
+            }
+
+            byte[][] results = new byte[exposures.Length][];
+            int stage = 0;
+            try
+            {
+                RegW(0xe0, 0x00);
+                SetLed(true);
+                if (onProgress != null) onProgress(1, exposures.Length);
+
+                for (int i = 0; i < numTransfers; i++)
+                {
+                    WinUsbNative.ResetEvent(events[i]);
+                    Marshal.StructureToPtr(new WinUsbNative.OVERLAPPED { hEvent = events[i] }, ovPtrs[i], false);
+                    WinUsbNative.WinUsb_ReadIsochPipeAsap(isochHandle, (uint)(i * xferBytes), xferBytes, i > 0, pktsPerXfer, descPtrs[i], ovPtrs[i]);
+                }
+
+                byte[] pktCopy = new byte[bytesPerInterval];
+                byte[] frame = new byte[FullSize];
+                int pos = 0, fnum = 0;
+                bool inFrame = false;
+                uint lastPts = 0;
+                byte lastFid = 0;
+                int cur = 0;
+                var sw = Stopwatch.StartNew();
+
+                while (stage < exposures.Length && sw.ElapsedMilliseconds < 9000)
+                {
+                    if (WinUsbNative.WaitForMultipleObjects(1, new IntPtr[] { events[cur] }, false, 1500) != 0) break;
+                    uint xfered;
+                    WinUsbNative.WinUsb_GetOverlappedResult(hUsb, ovPtrs[cur], out xfered, false);
+
+                    uint baseOff = (uint)(cur * xferBytes);
+                    for (int p = 0; p < pktsPerXfer && stage < exposures.Length; p++)
+                    {
+                        var d = (WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR)Marshal.PtrToStructure(
+                            IntPtr.Add(descPtrs[cur], p * descSize), typeof(WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR));
+                        if (d.Status != 0 || d.Length == 0) continue;
+
+                        int copyLen = (int)Math.Min(d.Length, bytesPerInterval);
+                        Marshal.Copy(IntPtr.Add(bigBuf, (int)(baseOff + d.Offset)), pktCopy, 0, copyLen);
+
+                        int off = 0, rem = copyLen;
+                        while (rem > 0 && stage < exposures.Length)
+                        {
+                            int len = Math.Min(rem, 2040);
+                            if (len < 12 || pktCopy[off] != 12) { inFrame = false; break; }
+                            byte flags = pktCopy[off + 1];
+                            if ((flags & UVC_STREAM_ERR) != 0 || (flags & UVC_STREAM_PTS) == 0) inFrame = false;
+                            else
+                            {
+                                uint pts = (uint)(pktCopy[off + 2] | (pktCopy[off + 3] << 8) | (pktCopy[off + 4] << 16) | (pktCopy[off + 5] << 24));
+                                byte fid = (byte)(flags & UVC_STREAM_FID);
+                                int payLen = len - 12;
+                                bool complete = false;
+
+                                if (pts != lastPts || fid != lastFid)
+                                {
+                                    if (inFrame && pos == FullSize) complete = true;
+                                    lastPts = pts; lastFid = fid; pos = 0; inFrame = true;
+                                    if (payLen > 0 && payLen <= FullSize)
+                                    {
+                                        Buffer.BlockCopy(pktCopy, off + 12, frame, 0, payLen);
+                                        pos = payLen;
+                                    }
+                                }
+                                else if (inFrame)
+                                {
+                                    if (payLen > 0 && pos + payLen <= FullSize)
+                                    {
+                                        Buffer.BlockCopy(pktCopy, off + 12, frame, pos, payLen);
+                                        pos += payLen;
+                                    }
+                                    if ((flags & UVC_STREAM_EOF) != 0)
+                                    {
+                                        lastPts = 0;
+                                        if (pos == FullSize) complete = true;
+                                        inFrame = false;
+                                    }
+                                }
+
+                                if (complete)
+                                {
+                                    fnum++;
+                                    if (fnum == 1)
+                                    {
+                                        // Startup transient frame: discard and pipeline exposure 1 early
+                                        SccbW(0x10, exposures[1]);
+                                    }
+                                    else if (fnum == 2)
+                                    {
+                                        results[0] = frame;
+                                        frame = new byte[FullSize];
+                                        stage = 1;
+                                        if (onProgress != null) onProgress(2, 3);
+                                    }
+                                    else if (fnum == 3)
+                                    {
+                                        results[1] = frame;
+                                        frame = new byte[FullSize];
+                                        stage = 2;
+                                        SccbW(0x10, exposures[2]);
+                                        if (onProgress != null) onProgress(3, 3);
+                                    }
+                                    else if (fnum == 5)
+                                    {
+                                        results[2] = frame;
+                                        stage = 3;
+                                    }
+                                }
+                            }
+                            off += len; rem -= len;
+                        }
+                    }
+
+                    if (stage < exposures.Length)
+                    {
+                        WinUsbNative.ResetEvent(events[cur]);
+                        Marshal.StructureToPtr(new WinUsbNative.OVERLAPPED { hEvent = events[cur] }, ovPtrs[cur], false);
+                        bool ok = WinUsbNative.WinUsb_ReadIsochPipeAsap(isochHandle, baseOff, xferBytes, true, pktsPerXfer, descPtrs[cur], ovPtrs[cur]);
+                        int err = ok ? 0 : Marshal.GetLastWin32Error();
+                        if (!ok && err != WinUsbNative.ERROR_IO_PENDING)
+                            WinUsbNative.WinUsb_ReadIsochPipeAsap(isochHandle, baseOff, xferBytes, false, pktsPerXfer, descPtrs[cur], ovPtrs[cur]);
+                    }
+                    cur = (cur + 1) % numTransfers;
+                }
+            }
+            finally
+            {
+                if (hUsb != IntPtr.Zero)
+                {
+                    RegW(0xe0, 0x01);
+                    WinUsbNative.WinUsb_AbortPipe(hUsb, isochPipe);
+                    Thread.Sleep(25);
+                    WinUsbNative.WinUsb_UnregisterIsochBuffer(isochHandle);
+                    WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 0);
+                }
+                for (int i = 0; i < numTransfers; i++)
+                {
+                    WinUsbNative.CloseHandle(events[i]);
+                    Marshal.FreeHGlobal(ovPtrs[i]);
+                    Marshal.FreeHGlobal(descPtrs[i]);
+                }
+                Marshal.FreeHGlobal(bigBuf);
+            }
+            return (stage == exposures.Length) ? results : null;
+        }
+
+        public void Dispose()
+        {
+            if (hUsb != IntPtr.Zero) { WinUsbNative.WinUsb_Free(hUsb); hUsb = IntPtr.Zero; }
+            if (hDev != new IntPtr(-1)) { WinUsbNative.CloseHandle(hDev); hDev = new IntPtr(-1); }
+            isochPipe = 0; bytesPerInterval = 0;
+        }
+    }
+
+    static class SlideProcessor
+    {
+        static readonly byte[] GammaLut = BuildGammaLut(1.75);
+        static readonly byte[] PrevLut = BuildGammaLut(1.95);
+        static readonly double[] TmPowLut = BuildTmPowLut(4096, 1.85);
+
+        static double[] BuildTmPowLut(int size, double gamma)
+        {
+            double[] lut = new double[size];
+            double inv = 1.0 / gamma;
+            double max = size - 1;
+            for (int i = 0; i < size; i++)
+                lut[i] = Math.Pow(i / max, inv) * 255.0;
+            return lut;
+        }
+
+        static byte[] BuildGammaLut(double gamma)
+        {
+            byte[] lut = new byte[256];
+            for (int v = 0; v < 256; v++)
+            {
+                double y = Math.Pow(v / 255.0, 1.0 / gamma);
+                lut[v] = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(y * 255.0)));
+            }
+            return lut;
+        }
+
+        static byte Clamp(double v)
+        {
+            if (v <= 0.0) return 0;
+            if (v >= 255.0) return 255;
+            return (byte)(v + 0.5);
+        }
+
+        // Ultra-fast upright 480x640 preview directly from 640x480 BGGR8 (< 1.5 ms, zero GDI RotateFlip!)
+        public static Bitmap BuildVgaPreviewUpright(byte[] raw)
+        {
+            const int sw = Ov5611Scanner.PrevW; // 640
+            const int sh = Ov5611Scanner.PrevH; // 480
+            // Output is rotated 90° CCW directly while writing: dw = 480, dh = 640
+            // Mapping for Rotate270FlipNone: src(sx, sy) -> dst(dx = sy, dy = sw - 1 - sx)
+            const int dw = sh; // 480
+            const int dh = sw; // 640
+            var bmp = new Bitmap(dw, dh, PixelFormat.Format24bppRgb);
+            var bd = bmp.LockBits(new Rectangle(0, 0, dw, dh), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            int stride = bd.Stride;
+            byte[] outBuf = new byte[stride * dh];
+
+            // Use 2x2 Bayer superpixels (240x320) doubled directly -> crisp, blazing fast (< 0.8 ms)
+            for (int sy = 0; sy < sh; sy += 2)
+            {
+                int r0 = sy * sw;
+                int r1 = (sy + 1) * sw;
+                int dx0 = sy * 3;
+                int dx1 = (sy + 1) * 3;
+                for (int sx = 0; sx < sw; sx += 2)
+                {
+                    byte b = PrevLut[raw[r0 + sx]];
+                    byte g = PrevLut[(raw[r0 + sx + 1] + raw[r1 + sx]) >> 1];
+                    byte r = PrevLut[raw[r1 + sx + 1]];
+
+                    int dy0 = (sw - 1 - sx) * stride;
+                    int dy1 = (sw - 2 - sx) * stride;
+
+                    int i00 = dy0 + dx0, i01 = dy0 + dx1, i10 = dy1 + dx0, i11 = dy1 + dx1;
+                    outBuf[i00] = b; outBuf[i00 + 1] = g; outBuf[i00 + 2] = r;
+                    outBuf[i01] = b; outBuf[i01 + 1] = g; outBuf[i01 + 2] = r;
+                    outBuf[i10] = b; outBuf[i10 + 1] = g; outBuf[i10 + 2] = r;
+                    outBuf[i11] = b; outBuf[i11 + 1] = g; outBuf[i11 + 2] = r;
+                }
+            }
+            Marshal.Copy(outBuf, 0, bd.Scan0, outBuf.Length);
+            bmp.UnlockBits(bd);
+            return bmp;
+        }
+
+        static byte[] DemosaicBgr(byte[] raw)
+        {
+            const int w = Ov5611Scanner.FullW;
+            const int h = Ov5611Scanner.FullH;
+            byte[] bgr = new byte[w * h * 3];
+            Parallel.For(0, h, y =>
+            {
+                int yt = y > 0 ? y - 1 : y + 1;
+                int yb = y < h - 1 ? y + 1 : y - 1;
+                int py = y & 1;
+                int row = y * w, rowT = yt * w, rowB = yb * w;
+                for (int x = 0; x < w; x++)
+                {
+                    int xl = x > 0 ? x - 1 : x + 1;
+                    int xr = x < w - 1 ? x + 1 : x - 1;
+                    int p0 = raw[row + x];
+                    int l = raw[row + xl], ri = raw[row + xr];
+                    int t = raw[rowT + x], bt = raw[rowB + x];
+                    int tl = raw[rowT + xl], tr = raw[rowT + xr];
+                    int bl = raw[rowB + xl], br = raw[rowB + xr];
+
+                    int r, g, b;
+                    int px = x & 1;
+                    if (py == 0 && px == 0) { b = p0; g = (l + ri + t + bt) >> 2; r = (tl + tr + bl + br) >> 2; }
+                    else if (py == 1 && px == 1) { r = p0; g = (l + ri + t + bt) >> 2; b = (tl + tr + bl + br) >> 2; }
+                    else if (py == 1 && px == 0) { g = p0; r = (l + ri) >> 1; b = (t + bt) >> 1; }
+                    else { g = p0; b = (l + ri) >> 1; r = (t + bt) >> 1; }
+
+                    int i = (row + x) * 3;
+                    bgr[i] = (byte)b;
+                    bgr[i + 1] = (byte)g;
+                    bgr[i + 2] = (byte)r;
+                }
+            });
+            return bgr;
+        }
+
+        static double EstimateExposureRatio(byte[] darker, byte[] brighter)
+        {
+            double sumL = 0; int cnt = 0;
+            for (int i = 0; i < Ov5611Scanner.FullSize * 3; i += 47)
+            {
+                byte a = darker[i], b = brighter[i];
+                if (a >= 25 && a <= 120 && b >= 40 && b <= 220)
+                {
+                    sumL += Math.Log((double)b / a);
+                    cnt++;
+                }
+            }
+            return cnt > 100 ? Math.Exp(sumL / cnt) : 2.0;
+        }
+
+        static readonly double[] RampLut = BuildRampLut();
+        static double[] BuildRampLut()
+        {
+            double[] lut = new double[256];
+            for (int v = 0; v < 256; v++)
+            {
+                if (v <= 180) lut[v] = 1.0;
+                else if (v >= 248) lut[v] = 0.0;
+                else lut[v] = 0.5 * (1.0 + Math.Cos(Math.PI * (v - 180.0) / 68.0));
+            }
+            return lut;
+        }
+
+        // Seamless parallel 3-exposure linear HDR radiance merge + highlight white balance + extended Reinhard tone map
+        public static void SaveHdrAndRaw(byte[][] rawFrames, string rawPath, string nicePath)
+        {
+            const int w = Ov5611Scanner.FullW;
+            const int h = Ov5611Scanner.FullH;
+            const int fs = Ov5611Scanner.FullSize;
+
+            // Parallel demosaic of all 3 frames simultaneously across CPU cores
+            byte[][] d = new byte[3][];
+            Parallel.For(0, 3, k => { d[k] = DemosaicBgr(rawFrames[k]); });
+
+            // Save raw PNG in parallel while computing HDR merge
+            var rawTask = Task.Run(() => SaveUprightPng(d[2], w, h, rawPath));
+
+            double r1 = EstimateExposureRatio(d[0], d[1]);
+            double r2 = r1 * EstimateExposureRatio(d[1], d[2]);
+            double[] gain = { r2, r2 / r1, 1.0 };
+
+            float[] hdr = new float[fs * 3];
+            Parallel.For(0, h, y =>
+            {
+                int start = y * w * 3;
+                int end = start + w * 3;
+                for (int i = start; i < end; i += 3)
+                {
+                    byte b0 = d[0][i], g0 = d[0][i + 1], r0 = d[0][i + 2];
+                    byte b1 = d[1][i], g1 = d[1][i + 1], r1p = d[1][i + 2];
+                    byte b2 = d[2][i], g2 = d[2][i + 1], r2p = d[2][i + 2];
+
+                    byte m1 = Math.Max(b1, Math.Max(g1, r1p));
+                    byte m2 = Math.Max(b2, Math.Max(g2, r2p));
+
+                    double w0 = 0.05 + (1.0 - RampLut[m1]);
+                    double w1 = RampLut[m1] * 0.9 + 0.05;
+                    double w2 = RampLut[m2] * 4.0;
+                    double ws = w0 + w1 + w2;
+
+                    hdr[i] = (float)((w0 * b0 * gain[0] + w1 * b1 * gain[1] + w2 * b2 * gain[2]) / ws);
+                    hdr[i + 1] = (float)((w0 * g0 * gain[0] + w1 * g1 * gain[1] + w2 * g2 * gain[2]) / ws);
+                    hdr[i + 2] = (float)((w0 * r0 * gain[0] + w1 * r1p * gain[1] + w2 * r2p * gain[2]) / ws);
+                }
+            });
+
+            double[] samples = new double[fs / 30 + 1];
+            int sc = 0;
+            for (int i = 0; i < fs * 3; i += 90)
+            {
+                double lum = 0.299 * hdr[i + 2] + 0.587 * hdr[i + 1] + 0.114 * hdr[i];
+                if (lum > 1.0 && sc < samples.Length) samples[sc++] = lum;
+            }
+
+            if (sc < 10)
+            {
+                SaveUprightPng(d[2], w, h, nicePath);
+                rawTask.Wait();
+                return;
+            }
+
+            Array.Sort(samples, 0, sc);
+            double whitePt = Math.Max(10.0, samples[(int)(sc * 0.992)]);
+            double thr = samples[(int)(sc * 0.92)];
+
+            double wbR = 0, wbG = 0, wbB = 0; int wbN = 0;
+            for (int i = 0; i < fs * 3; i += 27)
+            {
+                double lum = 0.299 * hdr[i + 2] + 0.587 * hdr[i + 1] + 0.114 * hdr[i];
+                if (lum >= thr && lum <= whitePt * 1.1)
+                {
+                    wbB += hdr[i]; wbG += hdr[i + 1]; wbR += hdr[i + 2]; wbN++;
+                }
+            }
+            double cR = 1.0, cG = 1.0, cB = 1.0;
+            if (wbN > 20)
+            {
+                double avgR = Math.Max(1.0, wbR / wbN);
+                double avgG = Math.Max(1.0, wbG / wbN);
+                double avgB = Math.Max(1.0, wbB / wbN);
+                double avgAll = (avgR + avgG + avgB) / 3.0;
+                cR = Math.Max(0.75, Math.Min(1.35, 1.0 + 0.7 * (avgAll / avgR - 1.0)));
+                cG = Math.Max(0.75, Math.Min(1.35, 1.0 + 0.7 * (avgAll / avgG - 1.0)));
+                cB = Math.Max(0.75, Math.Min(1.35, 1.0 + 0.7 * (avgAll / avgB - 1.0)));
+            }
+
+            double key = whitePt * 0.22;
+            double wpRatio = whitePt / key;
+            double wpSq = wpRatio * wpRatio * 1.6;
+            byte[] outBgr = new byte[fs * 3];
+
+            Parallel.For(0, h, y =>
+            {
+                int start = y * w * 3;
+                int end = start + w * 3;
+                for (int i = start; i < end; i += 3)
+                {
+                    double fb = hdr[i] * cB;
+                    double fg = hdr[i + 1] * cG;
+                    double fr = hdr[i + 2] * cR;
+
+                    double lum = Math.Max(0.0001, 0.299 * fr + 0.587 * fg + 0.114 * fb);
+                    double x = lum / key;
+                    double tm = (x * (1.0 + x / wpSq)) / (1.0 + x);
+                    int ti = (int)(tm * 4095.0 + 0.5);
+                    if (ti < 0) ti = 0; else if (ti > 4095) ti = 4095;
+                    double s = TmPowLut[ti] / lum;
+
+                    double ob = fb * s, og = fg * s, oR = fr * s;
+                    double ol = 0.299 * oR + 0.587 * og + 0.114 * ob;
+                    ob = ol + (ob - ol) * 1.15;
+                    og = ol + (og - ol) * 1.15;
+                    oR = ol + (oR - ol) * 1.15;
+
+                    outBgr[i] = Clamp(ob);
+                    outBgr[i + 1] = Clamp(og);
+                    outBgr[i + 2] = Clamp(oR);
+                }
+            });
+
+            SaveUprightPng(outBgr, w, h, nicePath);
+            rawTask.Wait();
+        }
+
+        static void SaveUprightPng(byte[] bgr, int w, int h, string path)
+        {
+            int dw = h, dh = w;
+            using (var bmp = new Bitmap(dw, dh, PixelFormat.Format24bppRgb))
+            {
+                var bd = bmp.LockBits(new Rectangle(0, 0, dw, dh), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+                int stride = bd.Stride;
+                byte[] rot = new byte[stride * dh];
+                Parallel.For(0, dh, dy =>
+                {
+                    int sx = w - 1 - dy;
+                    int dst = dy * stride;
+                    for (int dx = 0; dx < dw; dx++)
+                    {
+                        int si = (dx * w + sx) * 3;
+                        rot[dst++] = bgr[si];
+                        rot[dst++] = bgr[si + 1];
+                        rot[dst++] = bgr[si + 2];
+                    }
+                });
+                Marshal.Copy(rot, 0, bd.Scan0, rot.Length);
+                bmp.UnlockBits(bd);
+                bmp.Save(path, ImageFormat.Png);
+            }
+        }
+    }
+
+    static class Program
+    {
+        public static readonly string OutDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Diapositives");
+        public static readonly string RawDir = Path.Combine(OutDir, "brutes");
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            if (args.Length > 0 && args[0] == "--stop")
+            {
+                int myPid = Process.GetCurrentProcess().Id;
+                foreach (var p in Process.GetProcessesByName("ScannerDiapos"))
+                {
+                    if (p.Id != myPid)
+                    {
+                        try { p.Kill(); } catch { }
+                    }
+                }
+                return;
+            }
+
+            bool createdNew;
+            using (var mutex = new Mutex(true, "MedionScannerDiapos_Native_SingleInstance", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    MessageBox.Show(
+                        "Le scanner est déjà démarré !\nVous pouvez directement appuyer sur le bouton du scanner pour enregistrer une diapositive.",
+                        "Scanner de diapositives",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return;
+                }
+
+                Directory.CreateDirectory(OutDir);
+                Directory.CreateDirectory(RawDir);
+                Application.Run(new MainForm());
+            }
+        }
+    }
+
+    public class MainForm : Form
+    {
+        Label lblStatus;
+        Label lblSub;
+        Label lblCount;
+        PictureBox picPreview;
+        CheckBox chkGrid;
+        Button btnOpen;
+        Button btnStop;
+        Panel banner;
+
+        volatile bool closing = false;
+        volatile bool waitingForRelease = false;
+        DateTime releaseDeadlineUtc = DateTime.MaxValue;
+        volatile bool captureRequested = false;
+        volatile bool savingInProgress = false;
+        volatile bool showGrid = true;
+        volatile bool uiPreviewBusy = false;
+        int lastBtn = 1;
+        DateTime lastCapUtc = DateTime.MinValue;
+        int savedCount = 0;
+
+        static readonly byte[] SuccessWav = BuildChimeWav(true);
+        static readonly byte[] ErrorWav = BuildChimeWav(false);
+
+        public MainForm()
+        {
+            Text = "Scanner de diapositives";
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimizeBox = true;
+            StartPosition = FormStartPosition.CenterScreen;
+            MinimumSize = new Size(380, 480);
+            BackColor = Color.FromArgb(248, 250, 252);
+            Font = new Font("Segoe UI", 10f);
+
+            // Fit comfortably inside the current screen working area (safe on 125%-150% DPI laptops)
+            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int initH = Math.Min(780, Math.Max(480, wa.Height - 48));
+            int initW = Math.Min(560, Math.Max(400, Math.Min(wa.Width - 48, (int)(initH * 0.72))));
+            ClientSize = new Size(initW, initH);
+
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 4,
+                Padding = new Padding(16, 12, 16, 14),
+                BackColor = BackColor
+            };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            // Row 0: Status banner
+            banner = new Panel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(12, 10, 12, 10),
+                Margin = new Padding(0, 0, 0, 10),
+                BackColor = Color.FromArgb(224, 242, 254),
+                BorderStyle = BorderStyle.FixedSingle
+            };
+
+            var bannerStack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Color.Transparent
+            };
+            bannerStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            bannerStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            bannerStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            lblStatus = new Label
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 14.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(3, 105, 161),
+                Margin = new Padding(0, 0, 0, 2),
+                Text = "Connexion au scanner..."
+            };
+
+            lblSub = new Label
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9.75f),
+                ForeColor = Color.FromArgb(30, 41, 59),
+                Text = "Mode natif Windows (aperçu fluide ~33 i/s, HDR auto)."
+            };
+
+            bannerStack.Controls.Add(lblStatus, 0, 0);
+            bannerStack.Controls.Add(lblSub, 0, 1);
+            banner.Controls.Add(bannerStack);
+
+            // Row 1: Scalable live preview
+            picPreview = new PictureBox
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 0, 8),
+                BackColor = Color.FromArgb(15, 23, 42),
+                BorderStyle = BorderStyle.FixedSingle,
+                SizeMode = PictureBoxSizeMode.Zoom
+            };
+            picPreview.Paint += DrawAlignmentOverlay;
+            picPreview.Resize += (s, e) => picPreview.Invalidate();
+
+            // Row 2: Checkbox + live counter
+            var metaPanel = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            metaPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            metaPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            metaPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            chkGrid = new CheckBox
+            {
+                AutoSize = true,
+                Anchor = AnchorStyles.None,
+                Text = "Afficher les repères d'alignement",
+                Checked = true,
+                Font = new Font("Segoe UI", 9.5f),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            chkGrid.CheckedChanged += (s, e) => { showGrid = chkGrid.Checked; picPreview.Invalidate(); };
+
+            lblCount = new Label
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Font = new Font("Segoe UI", 11f),
+                ForeColor = Color.FromArgb(51, 65, 85),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Margin = new Padding(0, 2, 0, 2),
+                Text = ""
+            };
+
+            metaPanel.Controls.Add(chkGrid, 0, 0);
+            metaPanel.Controls.Add(lblCount, 0, 1);
+
+            // Row 3: Equal-width responsive buttons
+            var btnRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                Height = 48,
+                Margin = new Padding(0)
+            };
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            btnRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            btnOpen = new Button
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 6, 0),
+                Text = "Ouvrir mes diapositives",
+                Font = new Font("Segoe UI", 10.25f, FontStyle.Bold),
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            btnOpen.FlatAppearance.BorderSize = 0;
+            btnOpen.Click += (s, e) =>
+            {
+                Directory.CreateDirectory(Program.OutDir);
+                Process.Start("explorer.exe", "\"" + Program.OutDir + "\"");
+            };
+
+            btnStop = new Button
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(6, 0, 0, 0),
+                Text = "Fermer",
+                Font = new Font("Segoe UI", 10.25f),
+                BackColor = Color.FromArgb(226, 232, 240),
+                ForeColor = Color.FromArgb(30, 41, 59),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            btnStop.FlatAppearance.BorderSize = 0;
+            btnStop.Click += (s, e) => Close();
+
+            btnRow.Controls.Add(btnOpen, 0, 0);
+            btnRow.Controls.Add(btnStop, 1, 0);
+
+            root.Controls.Add(banner, 0, 0);
+            root.Controls.Add(picPreview, 0, 1);
+            root.Controls.Add(metaPanel, 0, 2);
+            root.Controls.Add(btnRow, 0, 3);
+            Controls.Add(root);
+
+            UpdateFolderCount();
+            Shown += (s, e) => Task.Run(() => ScannerLoop());
+            FormClosing += (s, e) =>
+            {
+                closing = true;
+                var img = picPreview.Image;
+                picPreview.Image = null;
+                if (img != null) img.Dispose();
+            };
+        }
+
+        // Compute the exact displayed rectangle of the zoomed image inside picPreview
+        RectangleF GetZoomedImageRect()
+        {
+            var img = picPreview.Image;
+            float cw = picPreview.ClientSize.Width;
+            float ch = picPreview.ClientSize.Height;
+            if (img == null || cw <= 0 || ch <= 0) return new RectangleF(0, 0, cw, ch);
+            float imgRatio = (float)img.Width / img.Height;
+            float boxRatio = cw / ch;
+            if (imgRatio > boxRatio)
+            {
+                float h = cw / imgRatio;
+                return new RectangleF(0, (ch - h) / 2f, cw, h);
+            }
+            else
+            {
+                float w = ch * imgRatio;
+                return new RectangleF((cw - w) / 2f, 0, w, ch);
+            }
+        }
+
+        void DrawAlignmentOverlay(object sender, PaintEventArgs e)
+        {
+            if (!showGrid || picPreview.Image == null) return;
+            var g = e.Graphics;
+            RectangleF r = GetZoomedImageRect();
+            float ox = r.X, oy = r.Y, w = r.Width, h = r.Height;
+
+            using (var penSubtle = new Pen(Color.FromArgb(145, 56, 189, 248), 1f))
+            using (var penDash = new Pen(Color.FromArgb(115, 255, 255, 255), 1f))
+            {
+                penDash.DashPattern = new float[] { 4f, 4f };
+                g.DrawLine(penDash, ox + w / 3f, oy, ox + w / 3f, oy + h);
+                g.DrawLine(penDash, ox + 2f * w / 3f, oy, ox + 2f * w / 3f, oy + h);
+                g.DrawLine(penDash, ox, oy + h / 3f, ox + w, oy + h / 3f);
+                g.DrawLine(penDash, ox, oy + 2f * h / 3f, ox + w, oy + 2f * h / 3f);
+
+                float cx = ox + w / 2f, cy = oy + h / 2f;
+                g.DrawLine(penSubtle, cx - 14, cy, cx + 14, cy);
+                g.DrawLine(penSubtle, cx, cy - 14, cx, cy + 14);
+
+                float mx = w * 0.05f, my = h * 0.04f;
+                float cw = Math.Max(14f, Math.Min(28f, w * 0.055f));
+                using (var penCorner = new Pen(Color.FromArgb(200, 56, 189, 248), 2f))
+                {
+                    g.DrawLine(penCorner, ox + mx, oy + my, ox + mx + cw, oy + my);
+                    g.DrawLine(penCorner, ox + mx, oy + my, ox + mx, oy + my + cw);
+                    g.DrawLine(penCorner, ox + w - mx, oy + my, ox + w - mx - cw, oy + my);
+                    g.DrawLine(penCorner, ox + w - mx, oy + my, ox + w - mx, oy + my + cw);
+                    g.DrawLine(penCorner, ox + mx, oy + h - my, ox + mx + cw, oy + h - my);
+                    g.DrawLine(penCorner, ox + mx, oy + h - my, ox + mx, oy + h - my - cw);
+                    g.DrawLine(penCorner, ox + w - mx, oy + h - my, ox + w - mx - cw, oy + h - my);
+                    g.DrawLine(penCorner, ox + w - mx, oy + h - my, ox + w - mx, oy + h - my - cw);
+                }
+            }
+        }
+
+        void SetStatus(Color bg, Color fg, string title, string sub)
+        {
+            if (IsDisposed || closing) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    banner.BackColor = bg;
+                    lblStatus.ForeColor = fg;
+                    lblStatus.Text = title;
+                    lblSub.Text = sub;
+                }));
+            }
+            catch { }
+        }
+
+        void UpdatePreviewImage(Bitmap newBmp)
+        {
+            if (IsDisposed || closing) { newBmp.Dispose(); uiPreviewBusy = false; return; }
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    try
+                    {
+                        if (IsDisposed || closing) { newBmp.Dispose(); return; }
+                        var old = picPreview.Image;
+                        picPreview.Image = newBmp;
+                        if (old != null) old.Dispose();
+                    }
+                    finally { uiPreviewBusy = false; }
+                }));
+            }
+            catch { newBmp.Dispose(); uiPreviewBusy = false; }
+        }
+
+        void ClearPreview()
+        {
+            if (IsDisposed || closing) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    var old = picPreview.Image;
+                    picPreview.Image = null;
+                    if (old != null) old.Dispose();
+                }));
+            }
+            catch { }
+        }
+
+        void UpdateFolderCount()
+        {
+            int maxIdx = 0, total = 0;
+            try
+            {
+                foreach (var f in Directory.GetFiles(Program.OutDir, "diapo_*.png"))
+                {
+                    var m = Regex.Match(Path.GetFileName(f), @"^diapo_(\d+)\.png$");
+                    if (m.Success)
+                    {
+                        total++;
+                        int n = int.Parse(m.Groups[1].Value);
+                        if (n > maxIdx) maxIdx = n;
+                    }
+                }
+            }
+            catch { }
+            savedCount = maxIdx;
+            if (!IsDisposed && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        lblCount.Text = "Diapositives enregistrées : " + total + "   (prochaine : diapo_" + (maxIdx + 1).ToString("D3") + ".png)";
+                    }));
+                }
+                catch { }
+            }
+        }
+
+        void ScannerLoop()
+        {
+            using (var scanner = new Ov5611Scanner())
+            {
+                bool announcedWaiting = false;
+
+                while (!closing)
+                {
+                    if (!scanner.IsOpen && !scanner.Open())
+                    {
+                        if (!announcedWaiting)
+                        {
+                            ClearPreview();
+                            SetStatus(Color.FromArgb(254, 243, 199), Color.FromArgb(146, 64, 14),
+                                "Scanner non branché",
+                                "Branchez le câble USB du scanner (détection automatique).");
+                            announcedWaiting = true;
+                        }
+                        Thread.Sleep(1000);
+                        continue;
+                    }
+
+                    announcedWaiting = false;
+                    lastBtn = 1;
+                    waitingForRelease = false;
+                    captureRequested = false;
+                    UpdateFolderCount();
+                    SetStatus(Color.FromArgb(220, 252, 231), Color.FromArgb(21, 128, 61),
+                        "✓ Scanner prêt !",
+                        "Alignez la diapositive, puis appuyez sur le bouton du scanner.");
+
+                    while (!closing && scanner.IsOpen)
+                    {
+                        // Run smooth ~33 fps 640x480 live preview until button triggers 5 MP shot
+                        bool doCapture = scanner.RunPreviewStream(
+                            () => closing,
+                            () => captureRequested,
+                            OnPreviewFrame,
+                            OnButtonPoll
+                        );
+
+                        if (closing || !scanner.IsOpen) break;
+
+                        if (doCapture)
+                        {
+                            captureRequested = false;
+                            // Short settle pause + OV5611 F#1 startup (~0.85s) keeps button vibration fully settled
+                            Thread.Sleep(250);
+                            if (closing) break;
+
+                            byte[] exps = new byte[] { 0x18, 0x48, 0xf9 };
+                            byte[][] bracket = scanner.CaptureHdrBracket(exps, (idx, tot) =>
+                            {
+                                SetStatus(Color.FromArgb(224, 242, 254), Color.FromArgb(3, 105, 161),
+                                    "Capture HDR " + idx + " / " + tot + "...",
+                                    "Ne touchez pas au scanner pendant la prise de vue.");
+                            });
+                            lastCapUtc = DateTime.UtcNow;
+
+                            if (bracket != null && bracket[0] != null && bracket[1] != null && bracket[2] != null)
+                            {
+                                int nextNum = savedCount + 1;
+                                string numStr = nextNum.ToString("D3");
+                                string rawPng = Path.Combine(Program.RawDir, "diapo_" + numStr + "_brute.png");
+                                string nicePng = Path.Combine(Program.OutDir, "diapo_" + numStr + ".png");
+                                savingInProgress = true;
+                                SetStatus(Color.FromArgb(224, 242, 254), Color.FromArgb(3, 105, 161),
+                                    "Fusion HDR en cours...",
+                                    "Création de diapo_" + numStr + ".png (5 MP).");
+                                Task.Run(() =>
+                                {
+                                    try
+                                    {
+                                        SlideProcessor.SaveHdrAndRaw(bracket, rawPng, nicePng);
+                                        UpdateFolderCount();
+                                        PlayChime(true);
+                                        SetStatus(Color.FromArgb(220, 252, 231), Color.FromArgb(21, 128, 61),
+                                            "✓ Diapo #" + nextNum + " enregistrée (HDR) !",
+                                            "Placez la suivante et appuyez sur le bouton du scanner.");
+                                    }
+                                    catch
+                                    {
+                                        PlayChime(false);
+                                        SetStatus(Color.FromArgb(254, 226, 226), Color.FromArgb(153, 27, 27),
+                                            "Erreur d'enregistrement",
+                                            "Réappuyez sur le bouton du scanner pour réessayer.");
+                                    }
+                                    finally { savingInProgress = false; }
+                                });
+                            }
+                            else
+                            {
+                                PlayChime(false);
+                                SetStatus(Color.FromArgb(254, 226, 226), Color.FromArgb(153, 27, 27),
+                                    "Capture incomplète",
+                                    "Réappuyez sur le bouton du scanner pour refaire la photo.");
+                            }
+                        }
+                    }
+
+                    scanner.Dispose();
+                    if (!closing) Thread.Sleep(400);
+                }
+            }
+        }
+
+        void OnButtonPoll(Ov5611Scanner scanner)
+        {
+            if (captureRequested || savingInProgress) return;
+            int val = scanner.RegR(0x22);
+            if (val < 0) { scanner.Dispose(); return; }
+            int btn = (val & 0x04) != 0 ? 1 : 0;
+            var now = DateTime.UtcNow;
+
+            if (waitingForRelease)
+            {
+                if (btn == 1 || now >= releaseDeadlineUtc)
+                {
+                    waitingForRelease = false;
+                    captureRequested = true;
+                    SetStatus(Color.FromArgb(224, 242, 254), Color.FromArgb(3, 105, 161),
+                        "Capture HDR 5 MP en cours...",
+                        "Ne touchez pas au scanner pendant la prise de vue.");
+                }
+                lastBtn = btn;
+                return;
+            }
+
+            if (lastBtn == 1 && btn == 0 && (now - lastCapUtc).TotalSeconds > 1.2)
+            {
+                waitingForRelease = true;
+                releaseDeadlineUtc = now.AddSeconds(2.0);
+                SetStatus(Color.FromArgb(224, 242, 254), Color.FromArgb(3, 105, 161),
+                    "Bouton détecté...",
+                    "Relâchez le bouton puis laissez la diapo immobile.");
+            }
+            lastBtn = btn;
+        }
+
+        void OnPreviewFrame(byte[] vgaFrame)
+        {
+            if (uiPreviewBusy || closing) return;
+            uiPreviewBusy = true;
+            try
+            {
+                var bmp = SlideProcessor.BuildVgaPreviewUpright(vgaFrame);
+                UpdatePreviewImage(bmp);
+            }
+            catch { uiPreviewBusy = false; }
+        }
+
+        static void PlayChime(bool success)
+        {
+            byte[] wav = success ? SuccessWav : ErrorWav;
+            Task.Run(() =>
+            {
+                try
+                {
+                    using (var ms = new MemoryStream(wav))
+                    using (var player = new SoundPlayer(ms))
+                    {
+                        player.PlaySync();
+                    }
+                }
+                catch { }
+            });
+        }
+
+        static byte[] BuildChimeWav(bool success)
+        {
+            const int sampleRate = 44100;
+            double duration = success ? 0.65 : 0.48;
+            int numSamples = (int)(sampleRate * duration);
+            byte[] data = new byte[44 + numSamples * 2];
+
+            using (var ms = new MemoryStream(data))
+            using (var bw = new BinaryWriter(ms))
+            {
+                bw.Write(new char[] { 'R', 'I', 'F', 'F' });
+                bw.Write(36 + numSamples * 2);
+                bw.Write(new char[] { 'W', 'A', 'V', 'E' });
+                bw.Write(new char[] { 'f', 'm', 't', ' ' });
+                bw.Write(16);
+                bw.Write((short)1);
+                bw.Write((short)1);
+                bw.Write(sampleRate);
+                bw.Write(sampleRate * 2);
+                bw.Write((short)2);
+                bw.Write((short)16);
+                bw.Write(new char[] { 'd', 'a', 't', 'a' });
+                bw.Write(numSamples * 2);
+
+                for (int i = 0; i < numSamples; i++)
+                {
+                    double t = (double)i / sampleRate;
+                    double s = 0.0;
+                    if (success)
+                    {
+                        double atk1 = Math.Min(1.0, t / 0.008);
+                        s += atk1 * Math.Exp(-t / 0.14) * (0.26 * Math.Sin(2.0 * Math.PI * 659.25 * t)
+                                                          + 0.05 * Math.Sin(2.0 * Math.PI * 1318.51 * t));
+                        if (t >= 0.085)
+                        {
+                            double t2 = t - 0.085;
+                            double atk2 = Math.Min(1.0, t2 / 0.007);
+                            s += atk2 * Math.Exp(-t2 / 0.22) * (0.24 * Math.Sin(2.0 * Math.PI * 987.77 * t2)
+                                                               + 0.06 * Math.Sin(2.0 * Math.PI * 1975.53 * t2));
+                        }
+                    }
+                    else
+                    {
+                        double atk1 = Math.Min(1.0, t / 0.010);
+                        s += atk1 * Math.Exp(-t / 0.10) * 0.20 * Math.Sin(2.0 * Math.PI * 392.00 * t);
+                        if (t >= 0.14)
+                        {
+                            double t2 = t - 0.14;
+                            double atk2 = Math.Min(1.0, t2 / 0.010);
+                            s += atk2 * Math.Exp(-t2 / 0.16) * 0.18 * Math.Sin(2.0 * Math.PI * 311.13 * t2);
+                        }
+                    }
+
+                    double tail = duration - t;
+                    if (tail < 0.02) s *= Math.Max(0.0, tail / 0.02);
+                    bw.Write((short)Math.Round(Math.Max(-1.0, Math.Min(1.0, s)) * 32767.0));
+                }
+            }
+            return data;
+        }
+    }
+}

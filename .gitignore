@@ -1,0 +1,11 @@
+*.exe
+*.dll
+*.pdb
+*.bin
+*.iso
+*.log
+*.user
+*.suo
+latest.bin
+diapo_*.png
+diapo_*_brute.png
