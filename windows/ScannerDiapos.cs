@@ -886,19 +886,36 @@ namespace MedionScannerNative
             return bgr;
         }
 
-        static double EstimateExposureRatio(byte[] darker, byte[] brighter)
+        static double EstimateExposureRatio(byte[] darker, byte[] brighter, byte expLow, byte expHigh)
         {
+            const int w = Ov5611Scanner.FullW;
+            const int h = Ov5611Scanner.FullH;
+            double nom = (double)expHigh / Math.Max(1, (int)expLow);
+            double fallback = Math.Pow(nom, 1.15);
             double sumL = 0; int cnt = 0;
-            for (int i = 0; i < Ov5611Scanner.FullSize * 3; i += 47)
+            int y0 = h * 8 / 100, y1 = h * 92 / 100;
+            int x0 = w * 12 / 100, x1 = w * 88 / 100;
+            for (int y = y0; y < y1; y += 4)
             {
-                byte a = darker[i], b = brighter[i];
-                if (a >= 25 && a <= 120 && b >= 40 && b <= 220)
+                int row = y * w;
+                for (int x = x0; x < x1; x += 4)
                 {
-                    sumL += Math.Log((double)b / a);
-                    cnt++;
+                    int i = (row + x) * 3;
+                    int bA = darker[i], gA = darker[i + 1], rA = darker[i + 2];
+                    int bB = brighter[i], gB = brighter[i + 1], rB = brighter[i + 2];
+                    int minA = Math.Min(bA, Math.Min(gA, rA));
+                    int maxA = Math.Max(bA, Math.Max(gA, rA));
+                    int maxB = Math.Max(bB, Math.Max(gB, rB));
+                    if (minA >= 20 && maxA <= 130 && gB >= 35 && maxB <= 225)
+                    {
+                        sumL += Math.Log((double)gB / gA);
+                        cnt++;
+                    }
                 }
             }
-            return cnt > 100 ? Math.Exp(sumL / cnt) : 2.0;
+            if (cnt < 300) return fallback;
+            double est = Math.Exp(sumL / cnt);
+            return Math.Max(nom * 0.65, Math.Min(nom * 1.65, est));
         }
 
         static readonly double[] RampLut = BuildRampLut();
@@ -914,8 +931,8 @@ namespace MedionScannerNative
             return lut;
         }
 
-        // Seamless parallel 3-exposure linear HDR radiance merge + highlight white balance + extended Reinhard tone map
-        public static void SaveHdrAndRaw(byte[][] rawFrames, string rawPath, string nicePath)
+        // Seamless parallel 3-exposure linear HDR radiance merge + exposure-aware tone mapping
+        public static void SaveHdrAndRaw(byte[][] rawFrames, byte[] exposures, string rawPath, string nicePath)
         {
             const int w = Ov5611Scanner.FullW;
             const int h = Ov5611Scanner.FullH;
@@ -928,8 +945,8 @@ namespace MedionScannerNative
             // Save raw PNG in parallel while computing HDR merge
             var rawTask = Task.Run(() => SaveUprightPng(d[2], w, h, rawPath));
 
-            double r1 = EstimateExposureRatio(d[0], d[1]);
-            double r2 = r1 * EstimateExposureRatio(d[1], d[2]);
+            double r1 = EstimateExposureRatio(d[0], d[1], exposures[0], exposures[1]);
+            double r2 = r1 * EstimateExposureRatio(d[1], d[2], exposures[1], exposures[2]);
             double[] gain = { r2, r2 / r1, 1.0 };
 
             float[] hdr = new float[fs * 3];
@@ -957,12 +974,20 @@ namespace MedionScannerNative
                 }
             });
 
-            double[] samples = new double[fs / 30 + 1];
+            // Sample strictly inside the slide area (exclude black plastic mount)
+            int cy0 = h * 8 / 100, cy1 = h * 92 / 100;
+            int cx0 = w * 12 / 100, cx1 = w * 88 / 100;
+            double[] samples = new double[fs / 16 + 1];
             int sc = 0;
-            for (int i = 0; i < fs * 3; i += 90)
+            for (int y = cy0; y < cy1; y += 5)
             {
-                double lum = 0.299 * hdr[i + 2] + 0.587 * hdr[i + 1] + 0.114 * hdr[i];
-                if (lum > 1.0 && sc < samples.Length) samples[sc++] = lum;
+                int row = y * w;
+                for (int x = cx0; x < cx1; x += 5)
+                {
+                    int i = (row + x) * 3;
+                    double lum = 0.299 * hdr[i + 2] + 0.587 * hdr[i + 1] + 0.114 * hdr[i];
+                    if (lum > 1.0 && sc < samples.Length) samples[sc++] = lum;
+                }
             }
 
             if (sc < 10)
@@ -973,20 +998,32 @@ namespace MedionScannerNative
             }
 
             Array.Sort(samples, 0, sc);
-            double whitePt = Math.Max(10.0, samples[(int)(sc * 0.992)]);
-            double thr = samples[(int)(sc * 0.92)];
+            double expScale = exposures[2] / 249.0;
+            double p50 = samples[sc / 2];
+            double p92 = samples[(int)(sc * 0.92)];
+            double p994 = samples[(int)(sc * 0.994)];
+
+            // Floor whitePt at full exposure scale so pitch-black slides stay dark instead of glowing beige
+            double whitePt = Math.Max(255.0 * expScale, p994);
 
             double wbR = 0, wbG = 0, wbB = 0; int wbN = 0;
-            for (int i = 0; i < fs * 3; i += 27)
+            for (int y = cy0; y < cy1; y += 4)
             {
-                double lum = 0.299 * hdr[i + 2] + 0.587 * hdr[i + 1] + 0.114 * hdr[i];
-                if (lum >= thr && lum <= whitePt * 1.1)
+                int row = y * w;
+                for (int x = cx0; x < cx1; x += 4)
                 {
-                    wbB += hdr[i]; wbG += hdr[i + 1]; wbR += hdr[i + 2]; wbN++;
+                    int i = (row + x) * 3;
+                    // Skip pixels clipped even in the shortest exposure to avoid cyan/yellow WB skew
+                    if (d[0][i] >= 240 || d[0][i + 1] >= 240 || d[0][i + 2] >= 240) continue;
+                    double lum = 0.299 * hdr[i + 2] + 0.587 * hdr[i + 1] + 0.114 * hdr[i];
+                    if (lum >= p92 && lum <= whitePt * 0.98)
+                    {
+                        wbB += hdr[i]; wbG += hdr[i + 1]; wbR += hdr[i + 2]; wbN++;
+                    }
                 }
             }
             double cR = 1.0, cG = 1.0, cB = 1.0;
-            if (wbN > 20)
+            if (wbN > 40)
             {
                 double avgR = Math.Max(1.0, wbR / wbN);
                 double avgG = Math.Max(1.0, wbG / wbN);
@@ -997,7 +1034,11 @@ namespace MedionScannerNative
                 cB = Math.Max(0.75, Math.Min(1.35, 1.0 + 0.7 * (avgAll / avgB - 1.0)));
             }
 
-            double key = whitePt * 0.22;
+            // Adaptive key: 0.22 on dark/backlit slides (lifts shadows), up to 0.44 on bright slides (prevents washout)
+            double midRatio = p50 / Math.Max(1.0, whitePt);
+            double keyFactor = 0.22 + 0.55 * Math.Max(0.0, Math.Min(0.40, midRatio - 0.08));
+            double minKey = (p994 < 60.0 * expScale ? 180.0 : 110.0) * expScale;
+            double key = Math.Max(minKey, whitePt * keyFactor);
             double wpRatio = whitePt / key;
             double wpSq = wpRatio * wpRatio * 1.6;
             byte[] outBgr = new byte[fs * 3];
@@ -1066,6 +1107,38 @@ namespace MedionScannerNative
     {
         public static readonly string OutDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Diapositives");
         public static readonly string RawDir = Path.Combine(OutDir, "brutes");
+        public static readonly string CounterFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "counter.txt");
+        public static readonly object CounterLock = new object();
+
+        public static int ReadPersistedCounter()
+        {
+            try
+            {
+                if (File.Exists(CounterFile))
+                {
+                    int v;
+                    if (int.TryParse(File.ReadAllText(CounterFile).Trim(), out v) && v >= 0)
+                        return v;
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        public static void WritePersistedCounter(int val)
+        {
+            try
+            {
+                string tmp = CounterFile + ".tmp";
+                File.WriteAllText(tmp, val.ToString());
+                if (File.Exists(CounterFile)) File.Delete(CounterFile);
+                File.Move(tmp, CounterFile);
+            }
+            catch
+            {
+                try { File.WriteAllText(CounterFile, val.ToString()); } catch { }
+            }
+        }
 
         [STAThread]
         static void Main(string[] args)
@@ -1127,6 +1200,9 @@ namespace MedionScannerNative
         int lastBtn = 1;
         DateTime lastCapUtc = DateTime.MinValue;
         int savedCount = 0;
+        volatile bool hasPreviewStats = false;
+        double lastPrevAvg = 0.0;
+        double lastPrevClip = 0.0;
 
         static readonly byte[] SuccessWav = BuildChimeWav(true);
         static readonly byte[] ErrorWav = BuildChimeWav(false);
@@ -1435,31 +1511,72 @@ namespace MedionScannerNative
             catch { }
         }
 
-        void UpdateFolderCount()
+        int ScanExistingSlides(out HashSet<int> usedIds, out int totalFinal)
         {
-            int maxIdx = 0, total = 0;
+            usedIds = new HashSet<int>();
+            totalFinal = 0;
+            int maxIdx = Program.ReadPersistedCounter();
             try
             {
-                foreach (var f in Directory.GetFiles(Program.OutDir, "diapo_*.png"))
+                foreach (var f in Directory.GetFiles(Program.OutDir, "diapo_*.png", SearchOption.AllDirectories))
                 {
-                    var m = Regex.Match(Path.GetFileName(f), @"^diapo_(\d+)\.png$");
-                    if (m.Success)
+                    string name = Path.GetFileName(f);
+                    var m = Regex.Match(name, @"^diapo_(\d+)(?:_brute)?\.png$", RegexOptions.IgnoreCase);
+                    if (!m.Success) continue;
+                    int n;
+                    if (int.TryParse(m.Groups[1].Value, out n))
                     {
-                        total++;
-                        int n = int.Parse(m.Groups[1].Value);
+                        usedIds.Add(n);
                         if (n > maxIdx) maxIdx = n;
                     }
+                    if (!name.EndsWith("_brute.png", StringComparison.OrdinalIgnoreCase))
+                        totalFinal++;
                 }
             }
             catch { }
-            savedCount = maxIdx;
+            return maxIdx;
+        }
+
+        int AllocateNextSlideNumber()
+        {
+            lock (Program.CounterLock)
+            {
+                HashSet<int> used;
+                int total;
+                int maxIdx = ScanExistingSlides(out used, out total);
+                if (savedCount > maxIdx) maxIdx = savedCount;
+                int next = maxIdx + 1;
+                while (used.Contains(next)
+                    || File.Exists(Path.Combine(Program.OutDir, "diapo_" + next.ToString("D5") + ".png"))
+                    || File.Exists(Path.Combine(Program.RawDir, "diapo_" + next.ToString("D5") + "_brute.png")))
+                {
+                    next++;
+                }
+                savedCount = next;
+                Program.WritePersistedCounter(next);
+                return next;
+            }
+        }
+
+        void UpdateFolderCount()
+        {
+            int maxIdx, total;
+            lock (Program.CounterLock)
+            {
+                HashSet<int> used;
+                maxIdx = ScanExistingSlides(out used, out total);
+                if (savedCount > maxIdx) maxIdx = savedCount;
+                else savedCount = maxIdx;
+                if (maxIdx > Program.ReadPersistedCounter())
+                    Program.WritePersistedCounter(maxIdx);
+            }
             if (!IsDisposed && IsHandleCreated)
             {
                 try
                 {
                     BeginInvoke((Action)(() =>
                     {
-                        lblCount.Text = "Diapositives enregistrées : " + total + "   (prochaine : diapo_" + (maxIdx + 1).ToString("D3") + ".png)";
+                        lblCount.Text = "Diapositives enregistrées : " + total + "   (prochaine : diapo_" + (maxIdx + 1).ToString("D5") + ".png)";
                     }));
                 }
                 catch { }
@@ -1516,19 +1633,36 @@ namespace MedionScannerNative
                             Thread.Sleep(250);
                             if (closing) break;
 
-                            byte[] exps = new byte[] { 0x18, 0x48, 0xf9 };
+                            // Choose optimal 3-exposure bracket dynamically from live preview brightness (zero extra frames!)
+                            byte[] exps;
+                            string modeTag = "";
+                            if (hasPreviewStats && (lastPrevClip >= 35.0 || lastPrevAvg >= 185.0))
+                            {
+                                exps = new byte[] { 0x05, 0x12, 0x42 };
+                                modeTag = " (très claire)";
+                            }
+                            else if (hasPreviewStats && (lastPrevClip >= 8.0 || lastPrevAvg >= 120.0))
+                            {
+                                exps = new byte[] { 0x0b, 0x26, 0x88 };
+                                modeTag = " (claire)";
+                            }
+                            else
+                            {
+                                exps = new byte[] { 0x18, 0x48, 0xf9 };
+                            }
+
                             byte[][] bracket = scanner.CaptureHdrBracket(exps, (idx, tot) =>
                             {
                                 SetStatus(Color.FromArgb(224, 242, 254), Color.FromArgb(3, 105, 161),
-                                    "Capture HDR " + idx + " / " + tot + "...",
+                                    "Capture HDR" + modeTag + " " + idx + " / " + tot + "...",
                                     "Ne touchez pas au scanner pendant la prise de vue.");
                             });
                             lastCapUtc = DateTime.UtcNow;
 
                             if (bracket != null && bracket[0] != null && bracket[1] != null && bracket[2] != null)
                             {
-                                int nextNum = savedCount + 1;
-                                string numStr = nextNum.ToString("D3");
+                                int nextNum = AllocateNextSlideNumber();
+                                string numStr = nextNum.ToString("D5");
                                 string rawPng = Path.Combine(Program.RawDir, "diapo_" + numStr + "_brute.png");
                                 string nicePng = Path.Combine(Program.OutDir, "diapo_" + numStr + ".png");
                                 savingInProgress = true;
@@ -1539,11 +1673,11 @@ namespace MedionScannerNative
                                 {
                                     try
                                     {
-                                        SlideProcessor.SaveHdrAndRaw(bracket, rawPng, nicePng);
+                                        SlideProcessor.SaveHdrAndRaw(bracket, exps, rawPng, nicePng);
                                         UpdateFolderCount();
                                         PlayChime(true);
                                         SetStatus(Color.FromArgb(220, 252, 231), Color.FromArgb(21, 128, 61),
-                                            "✓ Diapo #" + nextNum + " enregistrée (HDR) !",
+                                            "✓ Diapo #" + numStr + " enregistrée (HDR" + modeTag + ") !",
                                             "Placez la suivante et appuyez sur le bouton du scanner.");
                                     }
                                     catch
@@ -1607,6 +1741,27 @@ namespace MedionScannerNative
 
         void OnPreviewFrame(byte[] vgaFrame)
         {
+            // Fast center-crop exposure metering (< 0.02 ms) for adaptive HDR bracketing
+            const int pw = Ov5611Scanner.PrevW;
+            const int ph = Ov5611Scanner.PrevH;
+            long sum = 0; int cnt = 0, clip = 0;
+            for (int y = ph / 10; y < ph * 9 / 10; y += 16)
+            {
+                int row = y * pw;
+                for (int x = pw * 3 / 20; x < pw * 17 / 20; x += 16)
+                {
+                    int v = vgaFrame[row + x];
+                    sum += v; cnt++;
+                    if (v >= 240) clip++;
+                }
+            }
+            if (cnt > 0)
+            {
+                lastPrevAvg = (double)sum / cnt;
+                lastPrevClip = 100.0 * clip / cnt;
+                hasPreviewStats = true;
+            }
+
             if (uiPreviewBusy || closing) return;
             uiPreviewBusy = true;
             try
