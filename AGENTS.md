@@ -2,10 +2,10 @@
 
 This runbook lets an AI coding agent install and verify the **Medion MD 85561 / E82001** (`USB\VID_05A9&PID_1550`) slide scanner on any Windows 10/11 PC using the **native user-mode `WinUSB` driver** (no VirtualBox, no Linux VM, HVCI-compatible).
 
-## Method: Native Windows `WinUSB`
+## Primary Method: Native Windows `WinUSB` (Recommended)
 
 ### Why
-- Single **~38 KB** `ScannerDiapos.exe`, **~45 MB RAM**, **instant startup (`< 0.5 s`)**.
+- Single **~25 KB** `ScannerDiapos.exe`, **~37 MB RAM**, **instant startup (`< 0.5 s`)**.
 - Verified on hardware (Windows 10 IoT Enterprise LTSC 2024 `24H2`, Intel USB 3.1 xHCI):
   - `Sensor ID: 0x5611`, `reg(0x22)=0xef`
   - `Pipe[1]: id=0x81 type=1 maxPkt=0x13fc interval=1 bytesPerInterval=3060`
@@ -18,40 +18,32 @@ This runbook lets an AI coding agent install and verify the **Medion MD 85561 / 
 - Windows 7 ISO search: Microsoft no longer distributes them.
 
 ### Installation Steps
-1. Verify the scanner is connected (`pnputil /enum-devices /connected` shows `VID_05A9&PID_1550`).
+1. Verify scanner is connected (`pnputil /enum-devices /connected` shows `VID_05A9&PID_1550`).
 2. **One-time admin driver binding (`WinUSB`):**
    - Install Zadig (`winget install --id akeo.ie.Zadig -e`).
    - User opens Zadig (UAC required) → **Options → List All Devices** → select **`OVT Scanner` (`05A9 1550`)** → target **`WinUSB`** → **Replace Driver**.
    - Verify with `pnputil /enum-devices /connected`: device class becomes `USBDevice` (`Status: Started`).
-3. Run the installer from the repository root:
+3. Run installer from repo root:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
    ```
    This compiles `windows/ScannerDiapos.cs` (C# 5 compatible with .NET 4.x `csc.exe`, `/platform:x64 /target:winexe /codepage:65001`) into `%USERPROFILE%\MedionScanner\ScannerDiapos.exe`, creates `%USERPROFILE%\Pictures\Diapositives\brutes\`, and creates 2 Desktop shortcuts (`Démarrer le scanner` and `Mes diapositives`).
 4. **Verify capture via CLI probe (optional):**
-   Compile and run `native-winusb/native_probe.cs`:
-   ```powershell
-   & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /target:exe /codepage:65001 /optimize+ /r:System.Drawing.dll /out:native_probe.exe .\native-winusb\native_probe.cs
-   .\native_probe.exe diapo_native.png
-   ```
-   Expect `Sensor ID: 0x5611`, `FRAME COMPLETE #1 len=5038848`, `badHdr=0 errPkts=0`.
+   Compile and run `native-winusb/native_probe.cs` — expect `Sensor ID: 0x5611`, `FRAME COMPLETE #1 len=5038848`, `badHdr=0 errPkts=0`.
 5. **Verify GUI + physical button:**
    Launch `ScannerDiapos.exe` (status turns green **`✓ Scanner prêt !`**). Press the scanner's physical button once → release → `0.6 s` settle delay → soft `E5→B5` chime → `diapo_NNN.png` and `brutes\diapo_NNN_brute.png` appear.
 
 ### Critical Implementation Details (do not break!)
-
 - **C# 5 compiler compatibility:** `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` is C# 5. Do not use `=>` expression-bodied members, string interpolation `$"..."`, or null-conditional `?.`.
 - **High-bandwidth ISOC sizing:** `wMaxPacketSize = 0x13fc` means `1020 * (2+1) = 3060 bytes/interval`. `WinUsb_RegisterIsochBuffer` + `WinUsb_ReadIsochPipeAsap` uses **4 overlapped transfers × 32 microframes** (`391,680 B` ring). Keep `pktsPerXfer` a multiple of 8 microframes.
 - **Registry GUID lookup:** `ScannerDiapos.cs` reads `DeviceInterfaceGUIDs` (or `DeviceInterfaceGUID`) automatically from `HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_05A9&PID_1550\*\Device Parameters`, so it works regardless of the GUID Zadig generated.
-- **Anti-vibration delay:** `0.6 s` after physical button release on `reg 0x22` bit 2 (`0xef → 0xeb`) eliminates the 3 px shift / −8% sharpness drop caused by pressing the housing. The delay runs in parallel with the switch to 5 MP mode.
-- **HDR stream:** use one continuous 5 MP isochronous stream and change exposure register `0x10` on the fly (`0x18`, `0x48`, `0xf9`). Do **not** call `WinUsb_AbortPipe` between exposures — it wedges the `usbxhci.sys` stream.
-- **Orientation:** `RotateFlipType.Rotate270FlipNone` (90° CCW) matches vertical slides. Adjust if horizontal or mirrored.
-- **Output folders:** `%USERPROFILE%\Pictures\Diapositives\` for final HDR PNGs and `...\brutes\` for raw `0xf9` demosaiced frames.
+- **Anti-vibration delay:** `0.6 s` after physical button release on `reg 0x22` bit 2 (`0xef → 0xeb`) eliminates the 3 px shift / −8% sharpness drop caused by pressing the housing.
+- **Orientation:** `SaveUprightPng` writes 90° CCW directly (no `RotateFlip`). Adjust if horizontal or mirrored.
+- **Persistent 5-digit counter:** `counter.txt` next to `ScannerDiapos.exe` combined with a recursive scan of `Diapositives` (all subfolders + `brutes\`) using `^diapo_(\d+)(?:_brute)?\.png$` and `D5` output (`diapo_00001.png`). Never overwrites existing slides even when sorted into subfolders.
+- **Adaptive 3-exp HDR:** Bare LED saturates at `0x10=0x10` (`0x04=84.5`, `0x08=185.8`, `0x10=254.9`). Live preview selects `{0x05,0x12,0x42}` (very bright), `{0x0b,0x26,0x88}` (bright), or `{0x18,0x48,0xf9}` (normal/dark). `SaveHdrAndRaw` computes ratios/WB/percentiles strictly on the center crop, floors `whitePt` at `255 * exp[2]/249` (keeps dark slides dark), and adapts Reinhard `keyFactor` (`0.22..0.44`) from `median/whitePt`.
 
-### Hardware Reference
-
-- USB `05a9:1550`, bridge OV534/OV550, sensor **OV5611** (`0x5611`), native `2592×1944` BGGR8 (`5,038,848` bytes).
-- Preview mode `640×480` RAW8 (`307,200` bytes) from the `5610MQT_str61` register set.
-- Full-res mode from the `5610MQT_str53` register set.
-- Button: bridge register `0x22` bit 2, active-low.
-- Legacy 2008 driver diagnostics: `reference/ovt_windows_notes.md`.
+## Fallback Method: VirtualBox + Debian 13 Live (`legacy-virtualbox/` + `linux/`)
+Only needed if `WinUSB` cannot be bound on a locked-down machine:
+- Must use **xHCI** (`--usbehci off --usbxhci on`), never EHCI (`status=-18 -EXDEV`).
+- Must use **`--cpus 1`** under Hyper-V/NEM (2 vCPUs cause `soft lockup` / RCU stalls).
+- `linux/prebuilt/gspca_ov534_9.ko` targets kernel `6.12.117+deb13-amd64`; rebuild with `linux/build_module.sh` for other kernels.
