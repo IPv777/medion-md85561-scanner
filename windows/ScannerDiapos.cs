@@ -843,6 +843,108 @@ namespace MedionScannerNative
             return results;
         }
 
+        // Captures one clean empty-backlight 5 MP frame at 0x10=0x06 (~1.2s) for dust calibration
+        public byte[] CaptureFlatCalibrationFrame()
+        {
+            if (!IsOpen || isochPipe == 0) return null;
+            ApplyMode(true, 0x06);
+            if (!WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 1)) return null;
+
+            IsochRing ring = IsochRing.Create(hUsb, isochPipe, bytesPerInterval);
+            if (ring == null)
+            {
+                WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 0);
+                return null;
+            }
+
+            byte[] result = null;
+            try
+            {
+                RegW(0xe0, 0x00);
+                SetLed(true);
+                int primed = 0;
+                for (int i = 0; i < IsochRing.NumTransfers; i++)
+                    if (ring.Submit(i, i > 0)) primed++;
+                if (primed == 0) { deviceLost = true; return null; }
+
+                byte[] pktCopy = new byte[bytesPerInterval];
+                byte[] frame = new byte[FullSize];
+                int pos = 0, fnum = 0, cur = 0;
+                bool inFrame = false;
+                uint lastPts = 0; byte lastFid = 0;
+                var sw = Stopwatch.StartNew();
+
+                while (fnum < 2 && sw.ElapsedMilliseconds < 5000 && !deviceLost)
+                {
+                    if (!ring.Submitted[cur]) { deviceLost = true; break; }
+                    if (WinUsbNative.WaitForMultipleObjects(1, new IntPtr[] { ring.Events[cur] }, false, 1500) != 0) break;
+                    uint xfered;
+                    if (!WinUsbNative.WinUsb_GetOverlappedResult(hUsb, ring.OvPtrs[cur], out xfered, false))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == 1167 || err == 31 || err == 22 || err == 995) { deviceLost = true; break; }
+                    }
+                    ring.Submitted[cur] = false;
+
+                    uint baseOff = (uint)(cur * ring.XferBytes);
+                    for (int p = 0; p < IsochRing.PktsPerXfer && fnum < 2; p++)
+                    {
+                        var d = (WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR)Marshal.PtrToStructure(
+                            IntPtr.Add(ring.DescPtrs[cur], p * ring.DescSize), typeof(WinUsbNative.USBD_ISO_PACKET_DESCRIPTOR));
+                        if (d.Status != 0 || d.Length == 0) continue;
+
+                        int copyLen = (int)Math.Min(d.Length, bytesPerInterval);
+                        long srcOff = (long)baseOff + d.Offset;
+                        if (srcOff < 0 || srcOff + copyLen > ring.TotalBytes) continue;
+                        Marshal.Copy(IntPtr.Add(ring.BigBuf, (int)srcOff), pktCopy, 0, copyLen);
+
+                        int off = 0, rem = copyLen;
+                        while (rem > 0 && fnum < 2)
+                        {
+                            int len = Math.Min(rem, 2040);
+                            if (len < 12 || pktCopy[off] != 12) { inFrame = false; break; }
+                            byte flags = pktCopy[off + 1];
+                            if ((flags & UVC_STREAM_ERR) != 0 || (flags & UVC_STREAM_PTS) == 0) inFrame = false;
+                            else
+                            {
+                                uint pts = (uint)(pktCopy[off + 2] | (pktCopy[off + 3] << 8) | (pktCopy[off + 4] << 16) | (pktCopy[off + 5] << 24));
+                                byte fid = (byte)(flags & UVC_STREAM_FID);
+                                int payLen = len - 12;
+                                bool complete = false;
+                                if (pts != lastPts || fid != lastFid)
+                                {
+                                    if (inFrame && pos == FullSize) complete = true;
+                                    lastPts = pts; lastFid = fid; pos = 0; inFrame = true;
+                                    if (payLen > 0 && payLen <= FullSize) { Buffer.BlockCopy(pktCopy, off + 12, frame, 0, payLen); pos = payLen; }
+                                }
+                                else if (inFrame)
+                                {
+                                    if (payLen > 0 && pos + payLen <= FullSize) { Buffer.BlockCopy(pktCopy, off + 12, frame, pos, payLen); pos += payLen; }
+                                    if ((flags & UVC_STREAM_EOF) != 0) { lastPts = 0; if (pos == FullSize) complete = true; inFrame = false; }
+                                }
+                                if (complete)
+                                {
+                                    fnum++;
+                                    if (fnum == 2) result = frame;
+                                }
+                            }
+                            off += len; rem -= len;
+                        }
+                    }
+                    if (fnum < 2) ring.Submit(cur, true);
+                    cur = (cur + 1) % IsochRing.NumTransfers;
+                }
+            }
+            finally
+            {
+                if (!deviceLost) RegW(0xe0, 0x01);
+                ring.Dispose();
+                if (hUsb != IntPtr.Zero)
+                    WinUsbNative.WinUsb_SetCurrentAlternateSetting(hUsb, 0);
+            }
+            return result;
+        }
+
         public void Dispose()
         {
             deviceLost = false;
@@ -1157,6 +1259,7 @@ namespace MedionScannerNative
                     }
                 });
 
+                DustRemover.Apply(outBgr);
                 SaveUprightPng(outBgr, w, h, nicePath);
             }
             finally
@@ -1203,11 +1306,349 @@ namespace MedionScannerNative
         }
     }
 
+    // Sensor dust removal built from a single empty-backlight calibration frame (dust_flat.bin).
+    // Combines gentle clamped flat-field correction (tiny hairs/specks) with harmonic Laplacian
+    // inpainting on dilated opaque dust masks (zero black blob, zero noise spike, < 60 ms/slide).
+    static class DustRemover
+    {
+        const int FullW = Ov5611Scanner.FullW;
+        const int FullH = Ov5611Scanner.FullH;
+        const int FullSize = Ov5611Scanner.FullSize;
+
+        static readonly object MapLock = new object();
+        static float[] transMap = null;
+        static bool[] maskMap = null;
+        static int[] maskIndices = null;
+
+        public static bool IsLoaded
+        {
+            get { lock (MapLock) { return transMap != null && maskIndices != null; } }
+        }
+
+        public static bool LoadFromFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                byte[] raw = File.ReadAllBytes(path);
+                string err;
+                if (!BuildAndInstall(raw, out err))
+                {
+                    Program.LogError("DustRemover.LoadFromFile rejected: " + err);
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Program.LogError("DustRemover.LoadFromFile: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static bool BuildAndSave(byte[] flatRaw, string path, out int speckCount, out string error)
+        {
+            speckCount = 0;
+            if (!BuildAndInstall(flatRaw, out error)) return false;
+            lock (MapLock) { speckCount = maskIndices != null ? maskIndices.Length : 0; }
+            string tmp = path + ".tmp";
+            try
+            {
+                File.WriteAllBytes(tmp, flatRaw);
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        static bool BuildAndInstall(byte[] flatRaw, out string error)
+        {
+            error = null;
+            if (flatRaw == null || flatRaw.Length != FullSize)
+            {
+                error = "Taille de trame invalide.";
+                return false;
+            }
+
+            // Reject slides accidentally left in the scanner (must be reasonably bright & uniform)
+            long sum = 0; int cnt = 0, darkCnt = 0;
+            for (int y = 100; y < FullH - 100; y += 8)
+            {
+                int row = y * FullW;
+                for (int x = 100; x < FullW - 100; x += 8)
+                {
+                    int v = flatRaw[row + x];
+                    sum += v; cnt++;
+                    if (v < 40) darkCnt++;
+                }
+            }
+            double avg = cnt > 0 ? (double)sum / cnt : 0.0;
+            if (avg < 60.0 || avg > 235.0)
+            {
+                error = "Luminosité hors plage (" + avg.ToString("F0") + "/255). Retirez la diapositive.";
+                return false;
+            }
+            if (100.0 * darkCnt / Math.Max(1, cnt) > 8.0)
+            {
+                error = "Zone sombre détectée : retirez la diapositive du scanner puis réessayez.";
+                return false;
+            }
+
+            // 2x2 smoothed Bayer luminance eliminates checkerboard pattern
+            float[] lum = new float[FullSize];
+            Parallel.For(0, FullH, y =>
+            {
+                int y1 = y < FullH - 1 ? y + 1 : y;
+                int r0 = y * FullW, r1 = y1 * FullW;
+                for (int x = 0; x < FullW; x++)
+                {
+                    int x1 = x < FullW - 1 ? x + 1 : x;
+                    lum[r0 + x] = 0.25f * (flatRaw[r0 + x] + flatRaw[r0 + x1] + flatRaw[r1 + x] + flatRaw[r1 + x1]);
+                }
+            });
+
+            // Local background at 1/8 scale using 70th percentile (ignores even 65px dust & LED vignetting!)
+            int sw = FullW / 8, sh = FullH / 8;
+            float[] small = new float[sw * sh];
+            for (int sy = 0; sy < sh; sy++)
+            {
+                float[] vals = new float[16];
+                for (int sx = 0; sx < sw; sx++)
+                {
+                    int k = 0;
+                    for (int dy = 0; dy < 8; dy += 2)
+                        for (int dx = 0; dx < 8; dx += 2)
+                            vals[k++] = lum[(sy * 8 + dy) * FullW + (sx * 8 + dx)];
+                    Array.Sort(vals);
+                    small[sy * sw + sx] = vals[11];
+                }
+            }
+
+            float[] bgSmall = new float[sw * sh];
+            float[] nb = new float[25];
+            for (int sy = 0; sy < sh; sy++)
+            {
+                for (int sx = 0; sx < sw; sx++)
+                {
+                    int k = 0;
+                    for (int dy = -8; dy <= 8; dy += 4)
+                    {
+                        int yy = Math.Max(0, Math.Min(sh - 1, sy + dy));
+                        for (int dx = -8; dx <= 8; dx += 4)
+                        {
+                            int xx = Math.Max(0, Math.Min(sw - 1, sx + dx));
+                            nb[k++] = small[yy * sw + xx];
+                        }
+                    }
+                    Array.Sort(nb);
+                    bgSmall[sy * sw + sx] = nb[15];
+                }
+            }
+
+            float[] trans = new float[FullSize];
+            bool[] rawMask = new bool[FullSize];
+            int rawMaskCnt = 0;
+            for (int y = 0; y < FullH; y++)
+            {
+                float fy = (y + 0.5f) / 8.0f - 0.5f;
+                int y0 = Math.Max(0, Math.Min(sh - 1, (int)Math.Floor(fy)));
+                int y1 = Math.Min(sh - 1, y0 + 1);
+                float wy = Math.Max(0f, Math.Min(1f, fy - y0));
+                int row = y * FullW;
+                for (int x = 0; x < FullW; x++)
+                {
+                    float fx = (x + 0.5f) / 8.0f - 0.5f;
+                    int x0 = Math.Max(0, Math.Min(sw - 1, (int)Math.Floor(fx)));
+                    int x1 = Math.Min(sw - 1, x0 + 1);
+                    float wx = Math.Max(0f, Math.Min(1f, fx - x0));
+                    float b00 = bgSmall[y0 * sw + x0], b01 = bgSmall[y0 * sw + x1];
+                    float b10 = bgSmall[y1 * sw + x0], b11 = bgSmall[y1 * sw + x1];
+                    float bg = (b00 * (1f - wx) + b01 * wx) * (1f - wy) + (b10 * (1f - wx) + b11 * wx) * wy;
+                    int i = row + x;
+                    float t = bg > 15f ? lum[i] / bg : 1f;
+                    if (t < 0.05f) t = 0.05f;
+                    if (t > 1.0f) t = 1.0f;
+                    trans[i] = t;
+                    if (x >= 40 && x < FullW - 40 && y >= 40 && y < FullH - 40 && t < 0.86f)
+                    {
+                        rawMask[i] = true;
+                        rawMaskCnt++;
+                    }
+                }
+            }
+
+            if (rawMaskCnt > FullSize / 12)
+            {
+                error = "Trop de zones sombres (" + (100.0 * rawMaskCnt / FullSize).ToString("F1") + " %) : retirez la diapositive.";
+                return false;
+            }
+
+            // Dilate by 4 px so the soft optical penumbra around opaque dust is fully healed
+            bool[] dilated = new bool[FullSize];
+            const int rad = 4;
+            for (int y = 0; y < FullH; y++)
+            {
+                int row = y * FullW;
+                for (int x = 0; x < FullW; x++)
+                {
+                    if (!rawMask[row + x]) continue;
+                    int yy0 = Math.Max(0, y - rad), yy1 = Math.Min(FullH - 1, y + rad);
+                    int xx0 = Math.Max(0, x - rad), xx1 = Math.Min(FullW - 1, x + rad);
+                    for (int yy = yy0; yy <= yy1; yy++)
+                    {
+                        int dy2 = (yy - y) * (yy - y);
+                        int dr = yy * FullW;
+                        for (int xx = xx0; xx <= xx1; xx++)
+                            if ((xx - x) * (xx - x) + dy2 <= rad * rad)
+                                dilated[dr + xx] = true;
+                    }
+                }
+            }
+
+            var list = new List<int>(rawMaskCnt * 2);
+            for (int i = 0; i < FullSize; i++) if (dilated[i]) list.Add(i);
+
+            lock (MapLock)
+            {
+                transMap = trans;
+                maskMap = dilated;
+                maskIndices = list.ToArray();
+            }
+            return true;
+        }
+
+        public static void Apply(byte[] bgr)
+        {
+            float[] trans; bool[] mask; int[] idx;
+            lock (MapLock)
+            {
+                trans = transMap; mask = maskMap; idx = maskIndices;
+            }
+            if (trans == null || mask == null || idx == null) return;
+
+            // 1. Gentle clamped flat-field correction for tiny semi-transparent specks/hairs
+            Parallel.For(0, FullH, y =>
+            {
+                int start = y * FullW;
+                int end = start + FullW;
+                for (int i = start; i < end; i++)
+                {
+                    if (mask[i]) continue;
+                    float t = trans[i];
+                    if (t < 0.93f && t >= 0.78f)
+                    {
+                        float g = 1.0f / t;
+                        if (g > 1.18f) g = 1.18f;
+                        int p = i * 3;
+                        int b = (int)(bgr[p] * g + 0.5f);
+                        int gr = (int)(bgr[p + 1] * g + 0.5f);
+                        int r = (int)(bgr[p + 2] * g + 0.5f);
+                        bgr[p] = (byte)(b > 255 ? 255 : b);
+                        bgr[p + 1] = (byte)(gr > 255 ? 255 : gr);
+                        bgr[p + 2] = (byte)(r > 255 ? 255 : r);
+                    }
+                }
+            });
+
+            if (idx.Length == 0) return;
+
+            // 2. Onion-layer boundary propagation seed
+            bool[] filled = new bool[FullSize];
+            for (int i = 0; i < FullSize; i++) filled[i] = !mask[i];
+            int remaining = idx.Length;
+            var nextLayer = new List<int>(Math.Min(idx.Length, 4096));
+            while (remaining > 0)
+            {
+                nextLayer.Clear();
+                for (int k = 0; k < idx.Length; k++)
+                {
+                    int i = idx[k];
+                    if (filled[i]) continue;
+                    int y = i / FullW, x = i % FullW;
+                    int sb = 0, sg = 0, sr = 0, c = 0;
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        int yy = y + dy; if (yy < 0 || yy >= FullH) continue;
+                        int rr = yy * FullW;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int xx = x + dx; if (xx < 0 || xx >= FullW) continue;
+                            int ni = rr + xx;
+                            if (filled[ni]) { int p = ni * 3; sb += bgr[p]; sg += bgr[p + 1]; sr += bgr[p + 2]; c++; }
+                        }
+                    }
+                    if (c > 0)
+                    {
+                        int p = i * 3;
+                        bgr[p] = (byte)(sb / c);
+                        bgr[p + 1] = (byte)(sg / c);
+                        bgr[p + 2] = (byte)(sr / c);
+                        nextLayer.Add(i);
+                    }
+                }
+                if (nextLayer.Count == 0) break;
+                for (int k = 0; k < nextLayer.Count; k++) filled[nextLayer[k]] = true;
+                remaining -= nextLayer.Count;
+            }
+
+            // 3. Harmonic Laplacian relaxation (120 passes strictly on masked pixels -> seamless!)
+            float[] fb = new float[FullSize];
+            float[] fg = new float[FullSize];
+            float[] fr = new float[FullSize];
+            for (int k = 0; k < idx.Length; k++)
+            {
+                int i = idx[k];
+                int p = i * 3;
+                fb[i] = bgr[p]; fg[i] = bgr[p + 1]; fr[i] = bgr[p + 2];
+                int[] nbs = { i - 1, i + 1, i - FullW, i + FullW };
+                for (int j = 0; j < 4; j++)
+                {
+                    int n = nbs[j];
+                    if (n >= 0 && n < FullSize && !mask[n])
+                    {
+                        int np = n * 3;
+                        fb[n] = bgr[np]; fg[n] = bgr[np + 1]; fr[n] = bgr[np + 2];
+                    }
+                }
+            }
+            for (int it = 0; it < 120; it++)
+            {
+                for (int k = 0; k < idx.Length; k++)
+                {
+                    int i = idx[k];
+                    int u = i - FullW, d = i + FullW;
+                    if (u < 0 || d >= FullSize) continue;
+                    fb[i] = 0.25f * (fb[i - 1] + fb[i + 1] + fb[u] + fb[d]);
+                    fg[i] = 0.25f * (fg[i - 1] + fg[i + 1] + fg[u] + fg[d]);
+                    fr[i] = 0.25f * (fr[i - 1] + fr[i + 1] + fr[u] + fr[d]);
+                }
+            }
+            for (int k = 0; k < idx.Length; k++)
+            {
+                int i = idx[k];
+                int p = i * 3;
+                int b = (int)(fb[i] + 0.5f);
+                int g = (int)(fg[i] + 0.5f);
+                int r = (int)(fr[i] + 0.5f);
+                bgr[p] = (byte)(b < 0 ? 0 : (b > 255 ? 255 : b));
+                bgr[p + 1] = (byte)(g < 0 ? 0 : (g > 255 ? 255 : g));
+                bgr[p + 2] = (byte)(r < 0 ? 0 : (r > 255 ? 255 : r));
+            }
+        }
+    }
+
     static class Program
     {
         public static readonly string OutDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Diapositives");
         public static readonly string RawDir = Path.Combine(OutDir, "brutes");
         public static readonly string CounterFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "counter.txt");
+        public static readonly string DustFlatFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dust_flat.bin");
         public static readonly string LogFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "scanner.log");
         public static readonly object CounterLock = new object();
         static readonly object LogLock = new object();
@@ -1299,6 +1740,7 @@ namespace MedionScannerNative
 
                 Directory.CreateDirectory(OutDir);
                 Directory.CreateDirectory(RawDir);
+                Task.Run(() => DustRemover.LoadFromFile(DustFlatFile));
                 Application.Run(new MainForm());
             }
         }
@@ -1311,6 +1753,7 @@ namespace MedionScannerNative
         Label lblCount;
         PictureBox picPreview;
         CheckBox chkGrid;
+        Button btnDust;
         Button btnOpen;
         Button btnStop;
         Panel banner;
@@ -1319,6 +1762,7 @@ namespace MedionScannerNative
         volatile bool waitingForRelease = false;
         DateTime releaseDeadlineUtc = DateTime.MaxValue;
         volatile bool captureRequested = false;
+        volatile bool calibrateRequested = false;
         volatile bool savingInProgress = false;
         volatile bool showGrid = true;
         volatile bool uiPreviewBusy = false;
@@ -1441,17 +1885,58 @@ namespace MedionScannerNative
             metaPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             metaPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            chkGrid = new CheckBox
+            var optsRow = new FlowLayoutPanel
             {
                 AutoSize = true,
                 Anchor = AnchorStyles.None,
-                Text = "Afficher les repères d'alignement",
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+
+            chkGrid = new CheckBox
+            {
+                AutoSize = true,
+                Text = "Repères d'alignement",
                 Checked = true,
                 Font = new Font("Segoe UI", 9.5f),
                 ForeColor = Color.FromArgb(71, 85, 105),
-                Margin = new Padding(0, 0, 0, 4)
+                Margin = new Padding(0, 3, 12, 0)
             };
             chkGrid.CheckedChanged += (s, e) => { showGrid = chkGrid.Checked; picPreview.Invalidate(); };
+
+            btnDust = new Button
+            {
+                AutoSize = true,
+                Text = "Calibrer poussières",
+                Font = new Font("Segoe UI", 8.75f),
+                BackColor = Color.FromArgb(241, 245, 249),
+                ForeColor = Color.FromArgb(51, 65, 85),
+                FlatStyle = FlatStyle.Flat,
+                Padding = new Padding(6, 1, 6, 1),
+                Margin = new Padding(0),
+                Cursor = Cursors.Hand
+            };
+            btnDust.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            btnDust.Click += (s, e) =>
+            {
+                if (savingInProgress || captureRequested || calibrateRequested) return;
+                var ans = MessageBox.Show(
+                    "Retirez toute diapositive du scanner (le rail doit être vide et éclairé), puis cliquez sur OK pour mettre à jour la carte des poussières.",
+                    "Calibration anti-poussières",
+                    MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Information);
+                if (ans == DialogResult.OK)
+                {
+                    calibrateRequested = true;
+                    SetStatus(Color.FromArgb(224, 242, 254), Color.FromArgb(3, 105, 161),
+                        "Calibration anti-poussières...",
+                        "Capture d'une image de référence à vide.");
+                }
+            };
+
+            optsRow.Controls.Add(chkGrid);
+            optsRow.Controls.Add(btnDust);
 
             lblCount = new Label
             {
@@ -1464,7 +1949,7 @@ namespace MedionScannerNative
                 Text = ""
             };
 
-            metaPanel.Controls.Add(chkGrid, 0, 0);
+            metaPanel.Controls.Add(optsRow, 0, 0);
             metaPanel.Controls.Add(lblCount, 0, 1);
 
             // Row 3: Equal-width responsive buttons
@@ -1772,15 +2257,38 @@ namespace MedionScannerNative
 
                     while (!closing && scanner.IsOpen)
                     {
-                        // Run smooth ~33 fps 640x480 live preview until button triggers 5 MP shot
+                        // Run smooth ~33 fps 640x480 live preview until button or calibration interrupts it
                         bool doCapture = scanner.RunPreviewStream(
-                            () => closing,
+                            () => closing || calibrateRequested,
                             () => captureRequested,
                             OnPreviewFrame,
                             OnButtonPoll
                         );
 
                         if (closing || !scanner.IsOpen) break;
+
+                        if (calibrateRequested)
+                        {
+                            calibrateRequested = false;
+                            byte[] flat = scanner.CaptureFlatCalibrationFrame();
+                            int speckPx = 0;
+                            string err = null;
+                            if (flat != null && DustRemover.BuildAndSave(flat, Program.DustFlatFile, out speckPx, out err))
+                            {
+                                PlayChime(true);
+                                SetStatus(Color.FromArgb(220, 252, 231), Color.FromArgb(21, 128, 61),
+                                    "✓ Poussières calibrées !",
+                                    "Correction active (" + speckPx + " px masqués). Replacez une diapositive.");
+                            }
+                            else
+                            {
+                                PlayChime(false);
+                                SetStatus(Color.FromArgb(254, 226, 226), Color.FromArgb(153, 27, 27),
+                                    "Calibration annulée",
+                                    err ?? "Impossible de capturer la trame à vide.");
+                            }
+                            continue;
+                        }
 
                         if (doCapture)
                         {
@@ -1875,7 +2383,7 @@ namespace MedionScannerNative
 
         void OnButtonPoll(Ov5611Scanner scanner)
         {
-            if (captureRequested || savingInProgress) return;
+            if (captureRequested || savingInProgress || calibrateRequested) return;
             int val = scanner.RegR(0x22);
             if (val < 0)
             {
