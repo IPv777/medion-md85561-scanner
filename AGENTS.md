@@ -5,7 +5,7 @@ This runbook lets an AI coding agent install and verify the **Medion MD 85561 / 
 ## Primary Method: Native Windows `WinUSB` (Recommended)
 
 ### Why
-- Single **~45 KB** `ScannerDiapos.exe`, **~48 MB RAM**, **instant startup (`< 0.5 s`)**.
+- Single **~54 KB** `ScannerDiapos.exe`, **~48 MB RAM**, **instant startup (`< 0.5 s`)**.
 - Verified on hardware (Windows 10 IoT Enterprise LTSC 2024 `24H2`, Intel USB 3.1 xHCI):
   - `Sensor ID: 0x5611`, `reg(0x22)=0xef`
   - `Pipe[1]: id=0x81 type=1 maxPkt=0x13fc interval=1 bytesPerInterval=3060`
@@ -42,3 +42,4 @@ This runbook lets an AI coding agent install and verify the **Medion MD 85561 / 
 - **Persistent 5-digit counter:** `counter.txt` next to `ScannerDiapos.exe` combined with a recursive scan of `Diapositives` (all subfolders + `brutes\`) using `^diapo_(\d+)(?:_brute)?\.png$` and `D5` output (`diapo_00001.png`). Never overwrites existing slides even when sorted into subfolders.
 - **Adaptive 3-exp HDR:** Bare LED saturates at `0x10=0x10` (`0x04=84.5`, `0x08=185.8`, `0x10=254.9`). Live preview selects `{0x05,0x12,0x42}` (very bright), `{0x0b,0x26,0x88}` (bright), or `{0x18,0x48,0xf9}` (normal/dark). `SaveHdrAndRaw` computes ratios/WB/percentiles strictly on the center crop, floors `whitePt` at `255 * exp[2]/249` (keeps dark slides dark), and adapts Reinhard `keyFactor` (`0.22..0.44`) from `median/whitePt`.
 - **Reliability & safety:** `IsochRing` bounds-checks packet descriptors and drains aborted overlapped transfers before freeing native buffers; `OnButtonPoll` tolerates up to 2 transient `reg 0x22` glitches before setting `deviceLost` (never disposes mid-stream); `CaptureHdrBracket` verifies ascending frame averages; PNGs and `counter.txt` are written atomically via `.tmp` + `File.Replace`; `FormClosing` waits briefly for active saves and LED shutdown; errors log to rolling `scanner.log` (200 KB cap).
+- **Sensor dust removal (`DustRemover`):** Optional 1-click *Calibrer poussières* captures 1 empty-backlight 5 MP frame at `0x10=0x06` into `dust_flat.bin` (local to the machine — never commit it!). Uses local 70th-percentile background (ignores LED vignetting), rejects slides left inside, applies clamped flat-field correction (`0.78 <= t < 0.93`, max `1.18×`) + harmonic Laplacian inpainting (`t < 0.86`, `4 px` dilation, 120 passes) on the final HDR image only (`brutes\` untouched).
