@@ -1,6 +1,6 @@
 # Medion MD 85561 (E82001) Slide Scanner on Windows 10/11 — Native WinUSB
 
-**Single ~45 KB native Windows executable (`ScannerDiapos.exe`)** to run the **Medion MD 85561 / Life E82001** slide & negative scanner (`USB\VID_05A9&PID_1550`) on modern **Windows 10 / 11 (24H2)** with:
+**Single ~54 KB native Windows executable (`ScannerDiapos.exe`)** to run the **Medion MD 85561 / Life E82001** slide & negative scanner (`USB\VID_05A9&PID_1550`) on modern **Windows 10 / 11 (24H2)** with:
 - **Zero VirtualBox / zero Linux VM / zero Python / zero network ports**
 - **Microsoft-signed `WinUSB` driver** (**Memory Integrity / HVCI compatible!**)
 - **Instant startup (`< 0.5 s`)**, **~48 MB RAM**
@@ -8,6 +8,7 @@
 - **Smooth ~33 FPS live alignment preview** (`640×480` RAW8 native mode) with resizable window and image-fitted thirds/crosshair/corner overlay
 - **Physical button trigger** (bridge GPIO `0x22` bit 2 + non-blocking release wait + anti-vibration settle delay)
 - **Persistent 5-digit numbering** (`diapo_00001.png` up to `99,999`) with recursive subfolder scan and atomic writes (never overwrites sorted slides)
+- **Sensor dust removal** (1-click *Calibrer poussières* button with empty-scanner validation, clamped flat-field correction + harmonic Laplacian inpainting in **~40 ms**, leaves `brutes\` untouched)
 - **Soft synthesized two-note crystalline chime (`E5 → B5`)** on save
 - **Hot-plug safe**, graceful shutdown (turns LED off & finishes active save), rolling `scanner.log`, and **2 simple Desktop shortcuts** for non-technical users
 
